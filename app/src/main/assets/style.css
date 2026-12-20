@@ -1,5 +1,5 @@
 /* =====================================================================
- * TMX MapForge Offline 3.30.0 · 设计系统（主题切换稳定性修复见 3.28.0；保存反馈优化见 3.30.0）
+ * TMX MapForge Offline 3.31.0 · 设计系统（主题切换稳定性修复见 3.28.0；保存反馈优化见 3.30.0；网格编辑器见 3.31.0）
  * 重写说明：旧版样式由 2.4/2.5/2.6/3.0/3.0.3/3.0.7 多轮覆盖叠加而成，颜色大量硬编码，
  * 「亮白」主题下工具栏/图例/小地图/遮罩/输入框仍是深色。现统一为 CSS 变量驱动的三套主题。
  * ===================================================================== */
@@ -165,17 +165,32 @@ body[data-tone="light"] .mini-status em,body[data-tone="light"] .footer-note em{
 .on-demo{color:#fff;background:var(--accent)}
 .off-demo{color:var(--muted);background:var(--input);border:1px solid var(--line)}
 
-/* ---------- 海岸线方格 ---------- */
-.grid{display:grid;grid-template-columns:repeat(5,40px);gap:6px;justify-content:center;padding:10px 0 4px}
-.cell{width:40px;height:40px;min-height:40px;padding:0;border-radius:10px;display:grid;place-content:center;font-size:15px;font-weight:800;line-height:1;animation:cellIn .35s cubic-bezier(.3,1.4,.5,1) both;animation-delay:var(--d,0ms)}
+/* ---------- 海岸线方格（3.31.0：可调 5–30 尺寸的网格编辑器，移植自上游 GridEditor） ---------- */
+.grid-editor-controls{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;margin:8px 0 4px}
+.grid-size-field{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted)}
+.grid-size-field input{width:58px;min-height:30px;padding:3px 6px;text-align:center;font-size:13px}
+.grid-tools,.grid-history-tools{display:flex;gap:5px;flex-wrap:wrap}
+.grid-tools button,.grid-history-tools button{min-height:30px;padding:3px 9px;font-size:12px;border-radius:8px}
+.grid-tools button.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.grid-history-tools{margin-left:auto}
+.grid-history-tools button:disabled{opacity:.4;cursor:default}
+.grid-brush-label{margin:2px 0}
+.grid{display:grid;grid-template-columns:repeat(var(--grid-size,5),minmax(0,1fr));grid-template-rows:repeat(var(--grid-size,5),minmax(0,1fr));width:min(100%,300px);aspect-ratio:1/1;gap:2px;justify-content:center;padding:8px 0 4px;margin:0 auto;touch-action:none;user-select:none;-webkit-user-select:none;cursor:crosshair}
+.cell{position:relative;width:100%;height:100%;min-width:0;min-height:0;padding:0;border-radius:9px;display:grid;place-content:center;font-size:14px;font-weight:800;line-height:1;animation:cellIn .35s cubic-bezier(.3,1.4,.5,1) both;animation-delay:var(--d,0ms)}
 @keyframes cellIn{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
 .cell::before{content:"✕";color:var(--faint);transition:color .15s,transform .2s}
 .cell.on,.cell.on:hover:not(:disabled){background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 90%,#fff 10%),color-mix(in srgb,var(--accent) 75%,#000 25%));border-color:color-mix(in srgb,var(--accent) 70%,#fff 30%);box-shadow:inset 0 0 0 1px rgba(255,255,255,.2),0 3px 12px color-mix(in srgb,var(--accent) 35%,transparent)}
 .cell.on::before{content:"✓";color:#fff}
 .cell.off{background:var(--input);border-color:var(--line)}
-.cell:active{transform:scale(.88)}
+.cell:active{transform:scale(.92)}
 .cell.linked{animation:linked .5s ease}
 @keyframes linked{0%{box-shadow:0 0 0 0 var(--gold)}100%{box-shadow:0 0 0 9px transparent}}
+.grid.compact{gap:1px}
+.grid.compact .cell{border-radius:5px;animation:none}
+.grid.compact .cell::before{content:none}
+.grid.tiny .cell{border-radius:3px}
+.cell.preview{outline:2px solid var(--gold);outline-offset:-2px;z-index:1}
+.cell.preview-erase{outline:2px solid var(--danger);outline-offset:-2px;z-index:1}
 
 /* ---------- 出生点控制台 ---------- */
 .v3-summary{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:10px}
@@ -359,7 +374,7 @@ body[data-tone="light"] .step.done{color:#11885c}
   .map-controls{right:8px;top:62px;padding:4px;gap:4px}.map-controls button{width:34px;height:34px;min-height:34px}
   .tool-palette{left:50%;top:auto;bottom:118px;transform:translateX(-50%);flex-direction:row;animation:none}
   .tool-palette button{width:46px;min-height:44px}
-  .grid{grid-template-columns:repeat(5,38px)}.cell{width:38px;height:38px;min-height:38px}
+  .grid{width:min(100%,270px)}
   .toolrow.quad{grid-template-columns:repeat(2,1fr)}
   .spawn-row{grid-template-columns:28px 1fr 76px 26px}
   .toast-box{top:58px}

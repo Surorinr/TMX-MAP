@@ -63,15 +63,23 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.30.0 / 项目格式 3300', app.includes("const APP_VERSION = '3.30.0'") && app.includes('const PROJECT_FORMAT = 3300'));
-  check('3.30.0 Worker / PC 桥接标注已同步', worker.includes('3.30.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.30.0'));
+  check('前端版本为 v3.31.0 / 项目格式 3310', app.includes("const APP_VERSION = '3.31.0'") && app.includes('const PROJECT_FORMAT = 3310'));
+  check('3.31.0 Worker / PC 桥接标注已同步', worker.includes('3.31.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.31.0'));
+  check('3.31.0 可调海岸线网格编辑器（5–30 尺寸 / 画笔橡皮 / 悬停预览 / 撤销重做 / 格心采样缩放 / 配方码 v5）',
+    ['const GRID_MIN = 5, GRID_MAX = 30', 'function gridFootprint', 'function gridPointerDown', 'function gridResize', 'const sample = i => Math.min(oldSize - 1, Math.floor((i + 0.5) * oldSize / size))', 'function gridUndo', 'function gridRedo', 'function gridClear', 'function syncGridUI', "u8(wide ? RECIPE_VERSION : (RECIPE_SHAPES_V4.includes(String(d.shape)) ? 4 : 3))", 'if (ver >= 5) {'].every(k => app.includes(k))
+    && ['id="gridSize"', 'id="gridBrush"', 'id="gridErase"', 'id="gridBrushSize"', 'id="gridUndo"', 'id="gridRedo"', 'id="gridClear"'].every(k => html.includes(k))
+    && ['--grid-size', '.cell.preview', '.cell.preview-erase', '.grid.compact'].every(k => css.includes(k)));
+  check('3.31.0 引擎细分次数按种子网格尺寸计算（upscale_passes 替代固定表）', await (async () => {
+    const rs = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/pipeline.rs'), 'utf8');
+    return rs.includes('fn upscale_passes(seed_dimension: usize, min_dimension: usize)') && rs.includes('let num_upscales = upscale_passes(seed_dimension, min_dimension)') && !rs.includes('const UPSCALES:');
+  })());
   const [gradleConfig, cargoConfig, cargoLock, tauriConfig] = await Promise.all([
     readFile(resolve(PROJECT_ROOT, 'app/build.gradle.kts'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.toml'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 44') && gradleConfig.includes('versionName = "3.30.0-offline"') && cargoConfig.includes('version = "3.30.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.30.0"') && tauriConfig.includes('"version": "3.30.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 45') && gradleConfig.includes('versionName = "3.31.0-offline"') && cargoConfig.includes('version = "3.31.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.31.0"') && tauriConfig.includes('"version": "3.31.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';
@@ -81,7 +89,7 @@ try {
   // 3.26.0
   const i18nRes = await fetch(base + '/i18n.js'); const i18n = await i18nRes.text();
   // 3.27.0
-  check('3.27.0 新增 4 套形态（模板定义 / 缩略图 / 配方码末尾追加 / 版本 4 只用于新形态）', ['atoll', 'delta', 'highland', 'wetland'].every(id => ts.includes(`id: '${id}'`) && ts.includes(`case '${id}':`) && existsSync(resolve(ROOT, 'shapes', id + '.png'))) && app.includes("'two_sides', 'atoll', 'delta', 'highland', 'wetland']") && app.includes('u8(RECIPE_SHAPES_V4.includes(String(d.shape)) ? 4 : 3)') && ts.includes('meta.fordCap'));
+  check('3.27.0 新增 4 套形态（模板定义 / 缩略图 / 配方码末尾追加 / 版本 4 只用于新形态）', ['atoll', 'delta', 'highland', 'wetland'].every(id => ts.includes(`id: '${id}'`) && ts.includes(`case '${id}':`) && existsSync(resolve(ROOT, 'shapes', id + '.png'))) && app.includes("'two_sides', 'atoll', 'delta', 'highland', 'wetland']") && app.includes('RECIPE_SHAPES_V4.includes(String(d.shape)) ? 4 : 3') && ts.includes('meta.fordCap'));
   check('3.27.0 新增 6 套主题（静态 3 + 动态 3）且有色板 / 深色按钮文字 / 暂停处理', ['ink', 'steel', 'mint', 'snow', 'neon', 'wheat'].every(t => css.includes(`body[data-theme="${t}"]`) && css.includes(`.tm-sw[data-sw="${t}"]`) && app.includes(`id: '${t}'`)) && css.includes('body:is([data-theme="snow"],[data-theme="neon"]) .primary') && css.includes('body.fx-off[data-fx="neon"] .fx-c::after{opacity:0!important}'));
   check('3.27.0 形态总览 / 种子收藏 / 新角标锚点', ['async function showShapeOverview', 'function toggleSeedFav', "id: 'overview'", 'e.stopPropagation(); select(tiles[i])'].every(k => app.includes(k)) && html.includes('id="shapeOverview"') && ['.ov-grid', '.fav-row', '.new-dot'].every(k => css.includes(k)) && i18n.includes('"形态总览"'));
   // 3.25.0：陆地比例按参照物调节（山湖 ↔ 中央湖、火山 ↔ 周围陆地、两岸 ↔ 中央水道），沿岸骨架随水体缩放
@@ -90,9 +98,9 @@ try {
   check('3.26.0 新增 6 套主题（静态 3 + 动态 3）且有色板与暂停处理', ['sand', 'graphite', 'field', 'storm', 'firefly', 'sky'].every(t => css.includes(`body[data-theme="${t}"]`) && css.includes(`.tm-sw[data-sw="${t}"]`) && app.includes(`id: '${t}'`)) && css.includes('body.fx-off[data-fx="storm"] .fx-b{opacity:0!important}'));
   check('3.26.0 新旧对比 / 种子画廊 / 主题过渡 / 导入名称修复锚点', ['function showCompare', 'function stageCompare', 'function commitCompare', 'function showSeedGallery', 'function applyThemeAnimated', 'function releaseImportedName'].every(k => app.includes(k)) && ['id="cmpBtn"', 'id="shapeGallery"'].every(k => html.includes(k)) && ['.cmp-stage', '.gal-grid'].every(k => css.includes(k)) && app.includes('function applyThemeAnimated') && css.includes("最多支持 100 个"));
   check('3.25.0 模板定义比例参照物 / 沿岸骨架 / 熔岩流反函数', ["ref: '中央湖'", "ref: '火山（岩浆）'", "ref: '中央水道'", 'const RING = {', 'function radBlend', 'const flowInv = R =>', "hole = shape === 'volcano' ? T.LAVA : T.WATER"].every(k => ts.includes(k)));
-  check('3.25.0 界面显示比例参照 / 配方码格式版本 3 并识别重做模板的旧码', html.includes('id="shapeLandRef"') && app.includes("$('shapeLandRef').textContent") && /const RECIPE_VERSION = [34]/.test(app) && app.includes('RECIPE_SHAPES_V3.includes(d.shape)'));
+  check('3.25.0 界面显示比例参照 / 配方码格式版本 3 并识别重做模板的旧码', html.includes('id="shapeLandRef"') && app.includes("$('shapeLandRef').textContent") && /const RECIPE_VERSION = [345]/.test(app) && app.includes('RECIPE_SHAPES_V3.includes(d.shape)'));
   // 3.24.1：全量审查修复锚点
-  check('3.24.1 形态种子按生成器规则折叠 / 配方码格式版本 2 且识别旧版形态码', app.includes('TerrainShapes.normSeed(v)') && (app.includes('u8(RECIPE_VERSION)') || app.includes('u8(RECIPE_SHAPES_V4.includes')) && app.includes('(b[0] < 2 ||'));
+  check('3.24.1 形态种子按生成器规则折叠 / 配方码格式版本 2 且识别旧版形态码', app.includes('TerrainShapes.normSeed(v)') && app.includes('RECIPE_VERSION : (RECIPE_SHAPES_V4.includes') && app.includes('(b[0] < 2 ||'));
   check('3.24.1 模板场与比例无关并缓存 / 参数 NaN 防护 / 对角对称步长', ts.includes('const FIELD_CACHE_MAX = 160000') && !ts.includes('waterFrac') && ts.includes('const unit = (v, def)') && ts.includes('const cellQ = cellMin / (fr.E * fr.E)'));
   check('3.24.1 陆地比例滑块说明语义', html.includes('只改变陆地的多少'));
   check('3.21.0 陆地占比全路径为 10～90', [

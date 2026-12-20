@@ -26,7 +26,19 @@ use crate::tiles::{
     DECORATION_TILES_LEVEL_6, DECORATION_TILES_LEVEL_7, TERRAIN_LEVELS,
 };
 
-const UPSCALES: [usize; 9] = [5, 10, 20, 40, 80, 160, 320, 640, 1280];
+/// 3.31.0：按种子网格的实际边长计算细分次数（移植自上游 f66a61ef）。
+/// 细分次数取「让最终尺寸严格大于地图短边」所需的最少次数（至少 1 次）：
+/// 5×5 种子得到的次数与旧固定表 UPSCALES 完全一致；更大的种子网格（5–30 可调）起点更接近地图尺寸，
+/// 只需要更少的细分，不会在地图瓦片粒度以下产生无意义的细节。
+fn upscale_passes(seed_dimension: usize, min_dimension: usize) -> usize {
+    let mut passes = 1;
+    let mut size = seed_dimension.max(1) * 2;
+    while size <= min_dimension {
+        size *= 2;
+        passes += 1;
+    }
+    passes
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CoastlineFrame {
@@ -50,17 +62,13 @@ pub struct QuickGenerateFrame {
 pub fn run_coastline(state: &mut WizardState) -> Vec<CoastlineFrame> {
     let mut frames = Vec::new();
     let min_dimension = state.height.min(state.width);
-    let mut num_upscales = 1;
-    for (idx, upscale) in UPSCALES.iter().enumerate() {
-        if min_dimension >= *upscale {
-            num_upscales = idx + 1;
-        }
-    }
 
     let mut randomized_matrix = state
         .initial_matrix
         .clone()
         .unwrap_or_else(default_seed_matrix);
+    let seed_dimension = randomized_matrix.rows.min(randomized_matrix.cols);
+    let num_upscales = upscale_passes(seed_dimension, min_dimension);
     frames.push(matrix_frame("initial_matrix", &randomized_matrix));
 
     for i in 0..num_upscales {

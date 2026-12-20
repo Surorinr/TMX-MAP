@@ -150,9 +150,22 @@
   <section class="card" id="gridSec" data-card="coast">
     <button class="section-title" type="button"><span>海岸线模板</span><i class="chev"></i></button>
     <div class="card-body"><div>
-    <div class="coast-note" hidden>当前使用「地形形态」生成陆地，5×5 海岸线模板暂不生效；在「地形形态」中选择「经典」即可恢复。</div>
-    <div class="hint">点击方格开关陆地区域：<span class="hint-demo on-demo">✓ 陆地</span> / <span class="hint-demo off-demo">✕ 水域</span>。开启出生点对称后，镜像方格会同步联动。</div>
-    <div id="grid" class="grid"></div>
+    <div class="coast-note" hidden>当前使用「地形形态」生成陆地，海岸线网格模板暂不生效；在「地形形态」中选择「经典」即可恢复。</div>
+    <div class="hint">点击或拖动方格绘制陆地区域：<span class="hint-demo on-demo">✓ 陆地</span> / <span class="hint-demo off-demo">✕ 水域</span>。开启出生点对称后，镜像方格会同步联动；网格尺寸 5–30 可调，越大海岸线细节越丰富。</div>
+    <div class="grid-editor-controls">
+      <label class="grid-size-field"><span>网格尺寸</span><input id="gridSize" type="number" min="5" max="30" step="1" value="5" inputmode="numeric" aria-label="网格尺寸（5 到 30）"></label>
+      <div class="grid-tools" role="group" aria-label="网格绘制工具">
+        <button type="button" id="gridBrush" class="active" aria-pressed="true" title="画笔：把经过的方格设为陆地">画笔</button>
+        <button type="button" id="gridErase" aria-pressed="false" title="橡皮：把经过的方格设为水域">橡皮</button>
+      </div>
+      <div class="grid-history-tools">
+        <button type="button" id="gridUndo" disabled title="撤销上一步网格修改">撤销</button>
+        <button type="button" id="gridRedo" disabled title="重做被撤销的网格修改">重做</button>
+        <button type="button" id="gridClear" title="把全部方格设为水域">清空</button>
+      </div>
+    </div>
+    <label class="range-label grid-brush-label">画笔大小 <b id="gridBrushText">1</b><input id="gridBrushSize" type="range" min="1" max="10" step="1" value="1"></label>
+    <div id="grid" class="grid" style="--grid-size:5"></div>
     <div class="toolrow"><button id="gridRandom">随机模板</button><button id="gridInvert">反转</button><button id="gridDefault">默认</button></div>
     </div></div>
   </section>

@@ -104,8 +104,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.30.0';
-const PROJECT_FORMAT = 3300; // 3.30.0：仅增加状态反馈与错误提示，不改变项目载荷；旧项目照常读取
+const APP_VERSION = '3.31.0';
+const PROJECT_FORMAT = 3310; // 3.31.0：海岸线网格模板支持 5–30 可调尺寸（项目载荷的 grid 字段本就是二维数组，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -119,6 +119,7 @@ const DEFAULTS = {
   players: 10, resources: 12, mirror: 'vertical', preset: '5v5',
   symmetryStrength: 'balanced', slotOrder: 'alternate'
 };
+const GRID_MIN = 5, GRID_MAX = 30; // 3.31.0：海岸线种子网格可调范围（移植自上游 GridEditor）
 const DEFAULT_GRID = [[1,0,1,0,1],[1,1,0,1,1],[1,0,1,0,1],[1,1,0,1,1],[1,0,1,0,1]];
 const STEP_NAMES = ['海岸线', '墙体与丘陵', '高度与海洋', '指挥中心', '资源点', '完成'];
 const STEP_TOOLS = ['pan', 'brush', 'pan', 'cc', 'resource', 'pan'];
@@ -222,6 +223,7 @@ const S = {
   spawnRev: 0,             // 3.15.0：出生点修订号（任何出生点历史变化 +1），用于判断 Toast「撤销」是否仍对应同一步
   history: [], redoHistory: [],
   brushValue: 1, brushSize: 3, brushErasing: false, hillMode: 'brush',
+  grid: null, gridUndo: [], gridRedo: [], gridTool: 'brush', gridBrushSize: 1, gridHover: null, gridStroke: null, // 3.31.0：海岸线网格编辑器状态
   polygons: [], drawingPolygon: null, selectedPolygonId: null, selectedEdgeIndex: null,
   polygonSeq: 1, polyUndo: [], polyRedo: [],
   randomResourceKeys: new Set(),
@@ -615,58 +617,193 @@ function updateMirrorHint() {
   updateDensityHint();
 }
 
-/* ------------------------------------------------------------------ 海岸线 5×5 模板 */
-function getGrid() {
-  const cells = [...document.querySelectorAll('#grid .cell')];
-  const g = [];
-  cells.forEach((b, i) => { (g[Math.floor(i / 5)] ??= []).push(b.classList.contains('on') ? 1 : 0); });
-  return g.length === 5 ? g : DEFAULT_GRID.map(r => [...r]);
+/* ------------------------------------------------------------------ 海岸线模板（3.31.0：移植上游可调网格编辑器）
+ * 模板从固定 5×5 升级为 5–30 可调：支持画笔 / 橡皮拖动绘制、悬停落点预览、撤销 / 重做 / 清空；
+ * 尺寸变化按「格心采样」缩放（放大再缩回不会漂移）；对称模式下镜像方格同步联动。
+ * 默认仍为 5×5 经典棋盘，旧项目、旧配方码、旧偏好照常读取。 */
+const isValidGrid = g => Array.isArray(g) && g.length >= GRID_MIN && g.length <= GRID_MAX && g.every(r => Array.isArray(r) && r.length === g.length);
+function normalizeGrid(g) {
+  if (!isValidGrid(g)) return DEFAULT_GRID.map(r => [...r]);
+  return g.map(r => r.map(v => Number(v) ? 1 : 0));
 }
-function renderGrid(g = DEFAULT_GRID) {
-  if (!Array.isArray(g) || g.length !== 5 || g.some(r => !Array.isArray(r) || r.length !== 5)) g = DEFAULT_GRID;
-  const box = $('grid');
+const cloneGrid = g => g.map(r => [...r]);
+function getGrid() { return cloneGrid(normalizeGrid(S.grid)); }
+function gridMirrorSet(r, c, size = (S.grid || DEFAULT_GRID).length) {
+  const m = $('mirror').value, pts = new Set([`${r},${c}`]);
+  const add = (y, x) => { if (y >= 0 && x >= 0 && y < size && x < size) pts.add(`${y},${x}`); };
+  if (m === 'horizontal' || m === 'both') add(size - 1 - r, c);
+  if (m === 'vertical' || m === 'both') add(r, size - 1 - c);
+  if (m === 'diagonal1') add(c, r);
+  if (m === 'diagonal2') add(size - 1 - c, size - 1 - r);
+  if (m === 'both') add(size - 1 - r, size - 1 - c);
+  return pts;
+}
+/** 一次落笔（含镜像与画笔半径）会触及的全部方格；绘制与悬停预览共用同一份足迹，保证所见即所得 */
+function gridFootprint(row, col, brushSize = S.gridBrushSize) {
+  const size = (S.grid || DEFAULT_GRID).length, cells = new Map();
+  const start = -Math.floor(brushSize / 2);
+  for (let dr = start; dr < start + brushSize; dr++) for (let dc = start; dc < start + brushSize; dc++) {
+    const br = row + dr, bc = col + dc;
+    if (br < 0 || bc < 0 || br >= size || bc >= size) continue;
+    for (const s of gridMirrorSet(br, bc, size)) cells.set(s, s.split(',').map(Number));
+  }
+  return [...cells.values()];
+}
+function renderGrid(g = DEFAULT_GRID, { resetHistory = false } = {}) {
+  S.grid = normalizeGrid(g);
+  if (resetHistory) { S.gridUndo = []; S.gridRedo = []; }
+  S.gridHover = null; S.gridStroke = null;
+  const size = S.grid.length, box = $('grid');
+  box.style.setProperty('--grid-size', size);
+  box.classList.toggle('compact', size > 8);
+  box.classList.toggle('tiny', size > 16);
   box.innerHTML = '';
-  g.forEach((r, y) => r.forEach((v, x) => {
+  const frag = document.createDocumentFragment();
+  S.grid.forEach((r, y) => r.forEach((v, x) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'cell ' + (v ? 'on' : 'off');
-    b.style.setProperty('--d', `${(y * 5 + x) * 14}ms`);
-    b.setAttribute('aria-label', `海岸线方格 ${y + 1},${x + 1}`);
+    if (size <= 12) b.style.setProperty('--d', `${Math.min((y * size + x) * 14, 420)}ms`);
+    b.dataset.r = y; b.dataset.c = x;
+    b.setAttribute('aria-label', `海岸线方格 ${y + 1},${x + 1}：${v ? '陆地' : '水域'}`);
     b.setAttribute('aria-pressed', v ? 'true' : 'false');
-    b.onclick = () => mirrorCell(y, x, !b.classList.contains('on'));
-    box.appendChild(b);
+    frag.appendChild(b);
   }));
+  box.appendChild(frag);
+  syncGridUI();
 }
-function gridMirrorSet(r, c) {
-  const size = 5, m = $('mirror').value, pts = new Set([`${r},${c}`]);
-  if (m === 'horizontal' || m === 'both') pts.add(`${size - 1 - r},${c}`);
-  if (m === 'vertical' || m === 'both') pts.add(`${r},${size - 1 - c}`);
-  if (m === 'diagonal1') pts.add(`${c},${r}`);
-  if (m === 'diagonal2') pts.add(`${size - 1 - c},${size - 1 - r}`);
-  if (m === 'both') pts.add(`${size - 1 - r},${size - 1 - c}`);
-  return pts;
-}
+function gridCellEl(y, x) { const size = (S.grid || DEFAULT_GRID).length; return $('grid').children[y * size + x]; }
 function setCell(y, x, on, linked) {
-  const b = $('grid').children[y * 5 + x];
+  if (S.grid?.[y]) S.grid[y][x] = on ? 1 : 0;
+  const b = gridCellEl(y, x);
   if (!b) return;
   b.classList.toggle('on', on); b.classList.toggle('off', !on);
   b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.setAttribute('aria-label', `海岸线方格 ${y + 1},${x + 1}：${on ? '陆地' : '水域'}`);
   if (linked) { b.classList.remove('linked'); void b.offsetWidth; b.classList.add('linked'); }
 }
-function mirrorCell(r, c, on) {
-  const pts = gridMirrorSet(r, c);
+function gridPushUndo() {
+  S.gridUndo.push(cloneGrid(normalizeGrid(S.grid)));
+  if (S.gridUndo.length > 200) S.gridUndo.shift();
+  S.gridRedo = [];
+  syncGridUI();
+}
+function gridUndo() {
+  if (!S.gridUndo.length) return;
+  S.gridRedo.push(cloneGrid(S.grid));
+  renderGrid(S.gridUndo.pop());
+  queuePrefs();
+}
+function gridRedo() {
+  if (!S.gridRedo.length) return;
+  S.gridUndo.push(cloneGrid(S.grid));
+  renderGrid(S.gridRedo.pop());
+  queuePrefs();
+}
+function setGridTool(tool) {
+  S.gridTool = tool === 'erase' ? 'erase' : 'brush';
+  syncGridUI();
+}
+function syncGridUI() {
+  const g = S.grid || DEFAULT_GRID, size = g.length, maxBrush = Math.min(10, size);
+  S.gridBrushSize = clamp(Math.round(Number(S.gridBrushSize) || 1), 1, maxBrush);
+  const sizeEl = $('gridSize'); if (sizeEl) sizeEl.value = String(size);
+  const bs = $('gridBrushSize'); if (bs) { bs.max = String(maxBrush); bs.value = String(S.gridBrushSize); }
+  const bt = $('gridBrushText'); if (bt) bt.textContent = String(S.gridBrushSize);
+  const tb = $('gridBrush'), te = $('gridErase');
+  if (tb) { const on = S.gridTool !== 'erase'; tb.classList.toggle('active', on); tb.setAttribute('aria-pressed', String(on)); }
+  if (te) { const on = S.gridTool === 'erase'; te.classList.toggle('active', on); te.setAttribute('aria-pressed', String(on)); }
+  const u = $('gridUndo'), r = $('gridRedo'), c = $('gridClear');
+  if (u) u.disabled = !S.gridUndo.length;
+  if (r) r.disabled = !S.gridRedo.length;
+  if (c) c.disabled = !g.some(row => row.some(v => v));
+  gridUpdatePreview();
+}
+function gridUpdatePreview() {
+  const box = $('grid'); if (!box) return;
+  box.querySelectorAll('.cell.preview,.cell.preview-erase').forEach(b => b.classList.remove('preview', 'preview-erase'));
+  if (!S.gridHover) return;
+  const cls = S.gridTool === 'erase' ? 'preview-erase' : 'preview';
+  for (const [y, x] of gridFootprint(S.gridHover.row, S.gridHover.col)) gridCellEl(y, x)?.classList.add(cls);
+}
+function gridSetHover(cell) {
+  if (S.gridHover?.row === cell?.row && S.gridHover?.col === cell?.col) return;
+  S.gridHover = cell;
+  gridUpdatePreview();
+}
+function gridPaintAt(row, col) {
+  const st = S.gridStroke; if (!st) return;
+  const pts = gridFootprint(row, col), linkedSet = new Set(pts.map(([y, x]) => `${y},${x}`));
+  let changed = false;
+  for (const [y, x] of pts) {
+    if (S.grid[y][x] === st.value) continue;
+    changed = true;
+    setCell(y, x, st.value === 1, linkedSet.size > 1 && !(y === row && x === col));
+  }
+  if (changed) { st.changed = true; gridUpdatePreview(); }
+}
+function gridCellFromPoint(x, y) {
+  const el = document.elementFromPoint(x, y)?.closest?.('#grid .cell');
+  return el ? { row: Number(el.dataset.r), col: Number(el.dataset.c) } : null;
+}
+function gridPointerDown(e) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  const cell = gridCellFromPoint(e.clientX, e.clientY); if (!cell) return;
+  e.preventDefault();
+  S.gridStroke = { before: cloneGrid(S.grid), value: S.gridTool === 'erase' ? 0 : 1, changed: false };
+  try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+  gridPaintAt(cell.row, cell.col);
+}
+function gridPointerMove(e) {
+  const cell = gridCellFromPoint(e.clientX, e.clientY);
+  if (e.pointerType !== 'touch') gridSetHover(cell);
+  if (S.gridStroke && cell) gridPaintAt(cell.row, cell.col);
+}
+function gridPointerEnd(e) {
+  try { e.currentTarget.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+  const st = S.gridStroke;
+  if (!st) return;
+  S.gridStroke = null;
+  if (!st.changed) { syncGridUI(); return; }
+  S.gridUndo.push(st.before);
+  if (S.gridUndo.length > 200) S.gridUndo.shift();
+  S.gridRedo = [];
+  syncGridUI();
+  queuePrefs();
+}
+function gridKeyboardToggle(r, c) {
+  const size = S.grid.length, on = !S.grid[r]?.[c], pts = gridMirrorSet(r, c, size);
+  gridPushUndo();
   for (const s of pts) { const [y, x] = s.split(',').map(Number); setCell(y, x, on, pts.size > 1 && !(y === r && x === c)); }
+  gridUpdatePreview(); queuePrefs();
+}
+function gridClear() {
+  if (!S.grid?.some(row => row.some(v => v))) return;
+  gridPushUndo();
+  renderGrid(S.grid.map(row => row.map(() => 0)));
+  queuePrefs();
+}
+/** 调整网格尺寸：按格心采样（与上游 GridEditor 一致），10 → 9 → 10 能还原同一形状，不会逐次向右下漂移 */
+function gridResize(size) {
+  size = clamp(Math.round(Number(size) || GRID_MIN), GRID_MIN, GRID_MAX);
+  const prev = normalizeGrid(S.grid), oldSize = prev.length;
+  if (size === oldSize) { syncGridUI(); return; }
+  gridPushUndo();
+  const sample = i => Math.min(oldSize - 1, Math.floor((i + 0.5) * oldSize / size));
+  const next = Array.from({ length: size }, (_, r) => Array.from({ length: size }, (_, c) => prev[sample(r)][sample(c)]));
+  renderGrid(next);
   queuePrefs();
 }
 function randomGrid() {
-  const g = Array.from({ length: 5 }, () => Array(5).fill(0));
-  for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) g[y][x] = Math.random() < 0.62 ? 1 : 0;
-  renderGrid(g);
+  const size = (S.grid || DEFAULT_GRID).length, g = Array.from({ length: size }, () => Array(size).fill(0));
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) g[y][x] = Math.random() < 0.62 ? 1 : 0;
   // 按当前对称模式联动，保证模板本身对称
-  for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) {
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
     const on = g[y][x] === 1;
-    for (const s of gridMirrorSet(y, x)) { const [yy, xx] = s.split(',').map(Number); if (yy * 5 + xx > y * 5 + x) { g[yy][xx] = on ? 1 : 0; setCell(yy, xx, on, false); } }
+    for (const s of gridMirrorSet(y, x, size)) { const [yy, xx] = s.split(',').map(Number); if (yy * size + xx > y * size + x) g[yy][xx] = on ? 1 : 0; }
   }
+  gridPushUndo();
+  renderGrid(g);
   queuePrefs();
 }
 
@@ -1977,7 +2114,7 @@ function lerpStops(stops, t) {
   }
   return stops[stops.length - 1][1];
 }
-/* 3.31.2：地图配色的统一提亮函数（gamma 0.8）—— 画布 / 小地图 / 导出图与形态预览共用，
+/* 3.30.0：地图配色的统一提亮函数（gamma 0.8）—— 画布 / 小地图 / 导出图与形态预览共用，
  * 深色主题（火山玄武岩、深林）在小尺寸预览里不再糊成黑块，同时避免「预览比成品亮」的新差异。 */
 const liftColor = c => (window.TerrainShapes?.liftColor ? TerrainShapes.liftColor(c) : c);
 function sampleMatrix(m, maxW = 1024) {
@@ -2018,7 +2155,7 @@ function baseCanvasFor(m) {
         if (v > nw) { r *= 1.14; g *= 1.14; b *= 1.14; } else if (v < nw) { r *= 0.8; g *= 0.8; b *= 0.8; }
       }
     }
-    // 3.31.2：与形态预览共用同一个提亮函数（gamma 0.8），深色主题不再糊成一片黑，且保证预览 = 成品
+    // 3.30.0：与形态预览共用同一个提亮函数（gamma 0.8），深色主题不再糊成一片黑，且保证预览 = 成品
     d[i * 4] = liftColor(r); d[i * 4 + 1] = liftColor(g); d[i * 4 + 2] = liftColor(b); d[i * 4 + 3] = 255;
   }
   oc.putImageData(img, 0, 0);
@@ -4785,7 +4922,7 @@ function updateBestLabel() { const el = $('bestOfLabel'); if (el) el.textContent
 function sandbox(s, fn) {
   const keep = { snapshot: S.snapshot, auth: S.spawnAuthority, teams: S.teamOverrides, opt: S.lastOptimized, sel: S.selectedSpawn, pop: new Map(spawnPop), source: S.source };
   S.snapshot = s; S.teamOverrides = new Map(); S.selectedSpawn = -1;
-  // 3.31.1：候选是引擎生成的地图，缩略图必须按快照的主题调色板（paletteId 依赖 source === 'engine'）绘制；
+  // 3.30.0：候选是引擎生成的地图，缩略图必须按快照的主题调色板（paletteId 依赖 source === 'engine'）绘制；
   // 旧版在「图片导入」状态下择优时 source 仍是 import，候选缩略图退回通用配色，与采用后的地图颜色对不上。
   S.source = 'engine';
   try { return fn(); }
@@ -4828,7 +4965,7 @@ async function generateBestOf() {
   normalizeParamInputs();
   const p = params(), area = p.width * p.height;
   if (area > BEST_MAX_AREA) { toast(`择优生成适用于 400×400 以内的地图（当前 ${p.width}×${p.height}），大地图请直接「生成地图」`, 'warn', 4800); return; }
-  /* 3.31.2 修复：旧版按面积把张数悄悄砍到 4（`area > 256×256 ? 4 : 8`），
+  /* 3.30.0 修复：旧版按面积把张数悄悄砍到 4（`area > 256×256 ? 4 : 8`），
    * 用户在弹窗里选 6 张 / 8 张却只生成 4 张，进度也只跑到 4/4，看起来像「设置没生效」。
    * 现在严格按用户选择生成 2～8 张；失败张数单独统计并如实告知，不再静默少给。 */
   const n = clamp(bestOfN, 2, 8);
@@ -5250,7 +5387,7 @@ async function showSaveAs() {
  * 算法与对战化后处理见 terrain-shapes.js。形态在独立的 shape-worker.js 中计算（不占用引擎 Worker，取消时只结束它自己），
  * 结果是「水 / 平地 / 高地 / 坡道」矩阵，经引擎 set_coastline_from_image 导入后，沿用与大地图相同的分步流水线：
  *   形态 → 高度与海洋 → 资源 → JS 智能出生点 → 完成并生成 TMX。
- * 「经典」即原有的 5×5 海岸线模板算法，行为不变。
+ * 「经典」即原有的海岸线模板算法（3.31.0 起网格尺寸 5–30 可调，默认 5×5 行为不变）。
  * 所见即所得：预览使用的种子就是下一次生成使用的种子；种子框留空时每次生成后自动换一个新种子。 */
 const SHAPE_KEY = 'tmx_shape_v1';
 const SHAPE_THEMES = { 1: '丛林', 2: '雪山', 3: '火山', 4: '沙漠', 5: '森林' };
@@ -5306,7 +5443,7 @@ function shapeSeed() {
   return shapeState.previewSeed;
 }
 function shapeOpts(p, seed) {
-  // 3.31.1：带上成图用的贴图主题（= 当前 tileset），预览 / 缩略图按成品地图的同一套主题色着色
+  // 3.30.0：带上成图用的贴图主题（= 当前 tileset），预览 / 缩略图按成品地图的同一套主题色着色
   // （旧版预览固定绿地蓝水，火山模板的成品却是玄武岩 + 岩浆，同一张图两种颜色 → 「预览与实际不一致」）
   const theme = Number(p.tileset) || Number(shapeMeta(shapeState.id)?.theme) || 0;
   return { shape: shapeState.id, width: p.width, height: p.height, seed, land: shapeState.land / 100, rough: Number(shapeState.rough), mirror: p.mirroring, theme };
@@ -5354,7 +5491,7 @@ function loadShapePrefs() {
 }
 function renderShapeGrid() {
   const box = $('shapeGrid'); if (!box || !window.TerrainShapes) return;
-  const items = [{ id: 'classic', label: '经典', desc: '原有 5×5 海岸线模板算法' }, ...TerrainShapes.SHAPES];
+  const items = [{ id: 'classic', label: '经典', desc: '经典海岸线模板算法（默认 5×5，可调 5–30）' }, ...TerrainShapes.SHAPES];
   box.innerHTML = items.map((s, i) => `<button type="button" class="shape-tile${s.id === shapeState.id ? ' active' : ''}" data-shape="${s.id}" role="radio" aria-checked="${s.id === shapeState.id}" title="${escapeHtml(s.desc)}" style="--d:${i * 28}ms">
       <span class="shape-thumb">${s.id === 'classic' ? '<svg viewBox="0 0 40 40" aria-hidden="true"><g fill="currentColor"><rect x="4" y="4" width="9" height="9" rx="2"/><rect x="15.5" y="15.5" width="9" height="9" rx="2"/><rect x="27" y="4" width="9" height="9" rx="2"/><rect x="4" y="27" width="9" height="9" rx="2"/><rect x="27" y="27" width="9" height="9" rx="2"/><rect x="15.5" y="4" width="9" height="9" rx="2" opacity=".35"/><rect x="4" y="15.5" width="9" height="9" rx="2" opacity=".35"/><rect x="27" y="15.5" width="9" height="9" rx="2" opacity=".35"/><rect x="15.5" y="27" width="9" height="9" rx="2" opacity=".35"/></g></svg>' : `<img src="shapes/${s.id}.png" alt="" loading="lazy" decoding="async">`}</span>
       <span class="shape-name">${s.label}</span>${s.from ? '<i class="new-dot" aria-hidden="true">新</i>' : ''}</button>`).join('');
@@ -5544,7 +5681,7 @@ function bindShapeControls() {
     updateMirrorHint(); queuePrefs(); queueShapePreview(0);
   };
   $('shapePreviewWrap').onclick = () => { if (shapeActive()) generate(); };
-  // 3.31.1：换贴图主题也要重画预览，否则卡片还是上一个主题的颜色
+  // 3.30.0：换贴图主题也要重画预览，否则卡片还是上一个主题的颜色
   for (const id of ['width', 'height', 'mirror', 'tileset']) $(id).addEventListener('change', () => queueShapePreview());
   syncShapeUI();
   if (shapeActive()) queueShapePreview(300);
@@ -5685,7 +5822,7 @@ function applyProjectParams(p) {
   setPresetValue(p.preset); set('symmetryStrength', p.symmetryStrength || 'balanced'); set('slotOrder', p.slotOrder || 'alternate');
   set('mapName', p.mapName || '');
   onTeamModeChange({ quiet: true }); // 3.19.0
-  renderGrid(p.grid);
+  renderGrid(p.grid, { resetHistory: true });
   if (p.shape && (p.shape.id === 'classic' || shapeMeta(p.shape.id))) {
     shapeState.id = p.shape.id;
     if (Number.isFinite(+p.shape.land)) shapeState.land = clamp(+p.shape.land, 10, 90);
@@ -6013,7 +6150,7 @@ async function resetAll({ keepParams = false } = {}) {
     $('players').value = DEFAULTS.players; $('resources').value = DEFAULTS.resources; $('mirror').value = DEFAULTS.mirror;
     $('gamePreset').value = DEFAULTS.preset; $('symmetryStrength').value = DEFAULTS.symmetryStrength; $('slotOrder').value = DEFAULTS.slotOrder; onTeamModeChange({ quiet: true });
     $('mapName').value = ''; S.importedName = null; clearCompare(); $('seed').value = ''; $('wallMagnetism').value = 0; $('magnetText').textContent = '0';
-    renderGrid();
+    renderGrid(DEFAULT_GRID, { resetHistory: true });
     savePrefs();
   }
   // 地图已清空：丢弃「当前地图」缩略图与精确预览缓存，卡片回到「下一次生成」预览
@@ -6054,7 +6191,7 @@ function applyUserPreset(name) {
   const q = x.p, set = (id, v) => { const el = $(id); if (el && v != null && String(el.value) !== String(v)) { el.value = v; flashInput(id); } };
   set('width', q.w); set('height', q.h); set('tileset', q.ts); set('heightLevels', q.hl); set('oceanLevels', q.ol);
   set('players', q.pl); set('resources', q.rs); set('mirror', q.mirror); set('symmetryStrength', q.sym); set('slotOrder', q.slot);
-  if (Array.isArray(q.grid) && q.grid.length === 5) renderGrid(q.grid);
+  if (isValidGrid(q.grid)) renderGrid(q.grid, { resetHistory: true }); // 3.31.0：方案可保存 5–30 任意尺寸的网格模板
   if (q.shape && (q.shape === 'classic' || shapeMeta(q.shape))) {
     shapeState.id = q.shape;
     if (Number.isFinite(+q.land)) shapeState.land = clamp(+q.land, 10, 90);
@@ -6107,7 +6244,7 @@ function flushPrefs() { if (prefsTimer) { clearTimeout(prefsTimer); prefsTimer =
 function loadPrefs() {
   let s = null;
   try { s = JSON.parse(localStorage.getItem(PREF_KEY) || 'null'); } catch { s = null; }
-  if (!s) { renderGrid(); return; }
+  if (!s) { renderGrid(DEFAULT_GRID, { resetHistory: true }); return; }
   const set = (id, v) => { const el = $(id); if (el && v != null) el.value = v; };
   set('width', s.w); set('height', s.h); set('heightLevels', s.hl); set('oceanLevels', s.ol); set('players', s.pl); set('resources', s.rs);
   set('tileset', s.ts); set('mirror', s.mirror); setPresetValue(s.preset); set('symmetryStrength', s.sym); set('slotOrder', s.slot); set('mapName', s.name);
@@ -6121,7 +6258,7 @@ function loadPrefs() {
     S.nearRes = { enabled: s.nearRes.enabled !== false, perSpawn: clamp(Number(s.nearRes.perSpawn) || 2, 2, 4), min: clamp(Number(s.nearRes.min) || 10, 4, 120), max: clamp(Number(s.nearRes.max) || 20, 4, 160) };
     if (S.nearRes.max < S.nearRes.min) S.nearRes.max = S.nearRes.min;
   }
-  renderGrid(Array.isArray(s.grid) && s.grid.length === 5 ? s.grid : undefined);
+  renderGrid(isValidGrid(s.grid) ? s.grid : undefined, { resetHistory: true });
 }
 function syncPresetFromPlayers() {
   if (isFFA()) return; // 3.19.0：FFA 不固定人数，改人数时保持 FFA
@@ -6857,17 +6994,20 @@ const RECIPE_PRESETS = ['1v1', '2v2', '3v3', '4v4', '5v5', '10v10', '20v20', '25
 const RECIPE_SYM = ['strict', 'balanced', 'soft'];
 const RECIPE_SLOT = ['alternate', 'grouped', 'engine'];
 const RECIPE_ROUGH = ['0', '0.3', '0.8'];
-const RECIPE_LEN = 29; // 27 字节参数 + 2 字节 CRC
+const RECIPE_LEN = 29; // v1–v4：27 字节参数 + 2 字节 CRC（固定长度）
 /* 3.24.0：首字节为配方格式版本。地形形态模板在 3.24.0 重写，旧版（版本 1）的形态配方码参数仍然可解，
  * 但同一种子生成的轮廓与当年不同；写入版本 2 以便解码时识别并提示。字段布局两版完全相同。 */
 /* 3.25.0：山湖 / 火山 / 两岸狭路 / 群岛 / 沙漠 / 大陆六个模板按「陆地比例参照物」重做（其余五个模板逐格不变），
  * 写入版本 3；版本 2 的这六个模板的形态码在解码时提示轮廓已更新。字段布局三版完全相同。 */
 /* 3.27.0：新增 4 套形态（环礁 / 三角洲 / 高原要塞 / 沼泽），编码值追加在 RECIPE_SHAPES 末尾。用到新形态的码写版本 4，
  * 其余仍写版本 3 —— 旧版 App 读到版本 4 会提示「请升级」，而不是笼统的「参数超出范围」；不用新形态的码在旧版里照常可用。 */
-const RECIPE_VERSION = 4;
+/* 3.31.0：海岸线网格模板可调为 5–30。网格不是 5×5 时写版本 5：把原来 4 字节位图换成
+ * 「1 字节尺寸 + ceil(尺寸² / 8) 字节位图」，其余字段与版本 3 / 4 完全相同；5×5 仍写版本 3 / 4（29 字节），
+ * 保证旧版 App 对常用配方码照常可读。 */
+const RECIPE_VERSION = 5;
 const RECIPE_SHAPES_V4 = ['atoll', 'delta', 'highland', 'wetland'];
 const RECIPE_SHAPES_V3 = ['mountain_lake', 'volcano', 'two_sides', 'archipelago', 'desert', 'continent'];
-const RECIPE_RE = /TMX1-([A-Za-z0-9_-]{39})/;
+const RECIPE_RE = /TMX1-([A-Za-z0-9_-]{39,})/;
 const toB64Url = bytes => bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 /** 3.19.0：由「一组生成参数 + 形态信息」组成配方数据。ms = 地图实际使用的形态（S.mapShape），为空时取界面上的形态设置 */
 function recipeFrom(p, ms = null) {
@@ -6890,20 +7030,31 @@ function recipeData() {
   return recipeFrom(params(), S.snapshot && S.mapShape ? S.mapShape : null);
 }
 function encodeRecipe(d = recipeData()) {
-  const b = new Uint8Array(RECIPE_LEN), v = new DataView(b.buffer);
+  const grid = normalizeGrid(d.grid), size = grid.length;
+  const wide = size !== 5; // 3.31.0：非 5×5 网格用版本 5 可变长网格位图；5×5 保持旧版 29 字节格式
+  const gridBytes = wide ? Math.ceil(size * size / 8) : 0;
+  const len = wide ? RECIPE_LEN - 4 + 1 + gridBytes : RECIPE_LEN;
+  const b = new Uint8Array(len), v = new DataView(b.buffer);
   let o = 0;
   const u8 = x => { v.setUint8(o, x & 255); o += 1; }, u16 = x => { v.setUint16(o, x & 65535); o += 2; }, u32 = x => { v.setUint32(o, x >>> 0); o += 4; };
   const idx = (list, x, dft) => { const i = list.indexOf(String(x)); return i < 0 ? dft : i; };
-  u8(RECIPE_SHAPES_V4.includes(String(d.shape)) ? 4 : 3); u16(d.w); u16(d.h);
+  u8(wide ? RECIPE_VERSION : (RECIPE_SHAPES_V4.includes(String(d.shape)) ? 4 : 3)); u16(d.w); u16(d.h);
   u8((clamp(d.ts | 0, 1, 5) << 4) | idx(RECIPE_MIRRORS, d.mirror, 2));
   u8(d.hl); u8(d.ol); u8(d.pl); u16(d.rs);
-  let g = 0; (Array.isArray(d.grid) ? d.grid : DEFAULT_GRID).flat().slice(0, 25).forEach((x, i) => { if (Number(x)) g |= 1 << i; }); u32(g);
+  if (wide) {
+    u8(size);
+    const bits = new Uint8Array(gridBytes);
+    for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (grid[r][c]) { const i = r * size + c; bits[i >> 3] |= 1 << (i & 7); }
+    for (const x of bits) u8(x);
+  } else {
+    let g = 0; grid.flat().forEach((x, i) => { if (Number(x)) g |= 1 << i; }); u32(g);
+  }
   u8(idx(RECIPE_SHAPES, d.shape, 0)); u8(clamp(Math.round(Number(d.land) || 50), 10, 90)); u8(idx(RECIPE_ROUGH, d.rough, 1)); u32(d.seed || 0);
   u8(idx(RECIPE_PRESETS, d.preset, 255)); u8((idx(RECIPE_SYM, d.sym, 1) << 4) | idx(RECIPE_SLOT, d.slot, 0));
   const n = d.near || NEAR_RES_DEFAULTS;
   u8((n.enabled !== false ? 1 : 0) | (clamp(n.perSpawn | 0 || 2, 2, 4) << 1)); u8(clamp(n.min | 0 || 10, 4, 160)); u8(clamp(n.max | 0 || 20, 4, 160));
   u16(crc32(b.subarray(0, o)));
-  if (o !== RECIPE_LEN) throw new Error('配方码字段长度不一致'); // 防止以后增删字段时忘记同步 RECIPE_LEN
+  if (o !== len) throw new Error('配方码字段长度不一致'); // 防止以后增删字段时忘记同步长度计算
   return 'TMX1-' + toB64Url(b);
 }
 /** 从任意文本中找出配方码并解码：{ data, code } 或 { error } */
@@ -6911,16 +7062,32 @@ function decodeRecipe(text) {
   const m = RECIPE_RE.exec(String(text || ''));
   if (!m) return { error: /TMX\d+-/.test(String(text || '')) ? '配方码不完整：请确认整段复制（TMX1- 后面应有 39 个字符）' : '没有找到配方码（格式：TMX1-…）' };
   let b; try { b = base64ToBytes(m[1]); } catch { return { error: '配方码已损坏' }; }
-  if (b.length !== RECIPE_LEN) return { error: '配方码已损坏' };
+  if (b.length < RECIPE_LEN) return { error: '配方码已损坏' };
+  const ver = b[0];
+  if (ver > RECIPE_VERSION) return { error: '这是更新版本生成的配方码，请升级 App 后再使用' };
+  if (ver < 1) return { error: '配方码已损坏' };
+  // 3.31.0：版本 5 的网格区 = 1 字节尺寸 + ceil(尺寸² / 8) 字节位图；尺寸位于固定偏移 11
+  let total = RECIPE_LEN;
+  if (ver >= 5) {
+    const gs = b[11];
+    if (gs < GRID_MIN || gs > GRID_MAX) return { error: '配方码已损坏' };
+    total = RECIPE_LEN - 4 + 1 + Math.ceil(gs * gs / 8);
+  }
+  if (b.length !== total) return { error: '配方码已损坏' };
   const v = new DataView(b.buffer, b.byteOffset, b.length);
-  if ((crc32(b.subarray(0, RECIPE_LEN - 2)) & 65535) !== v.getUint16(RECIPE_LEN - 2)) return { error: '配方码校验失败：可能复制不完整或被改动过' };
-  if (b[0] < 1 || b[0] > RECIPE_VERSION) return { error: '这是更新版本生成的配方码，请升级 App 后再使用' };
+  if ((crc32(b.subarray(0, total - 2)) & 65535) !== v.getUint16(total - 2)) return { error: '配方码校验失败：可能复制不完整或被改动过' };
   let o = 1;
   const u8 = () => v.getUint8(o++), u16 = () => { const x = v.getUint16(o); o += 2; return x; }, u32 = () => { const x = v.getUint32(o); o += 4; return x; };
   const d = { w: u16(), h: u16() };
   const tm = u8(); d.ts = tm >> 4; d.mirror = RECIPE_MIRRORS[tm & 15];
   d.hl = u8(); d.ol = u8(); d.pl = u8(); d.rs = u16();
-  const g = u32(); d.grid = Array.from({ length: 5 }, (_, r) => Array.from({ length: 5 }, (_, c) => (g >>> (r * 5 + c)) & 1));
+  if (ver >= 5) {
+    const size = u8(), bits = new Uint8Array(Math.ceil(size * size / 8));
+    for (let i = 0; i < bits.length; i++) bits[i] = u8();
+    d.grid = Array.from({ length: size }, (_, r) => Array.from({ length: size }, (_, c) => { const i = r * size + c; return (bits[i >> 3] >> (i & 7)) & 1; }));
+  } else {
+    const g = u32(); d.grid = Array.from({ length: 5 }, (_, r) => Array.from({ length: 5 }, (_, c) => (g >>> (r * 5 + c)) & 1));
+  }
   d.shape = RECIPE_SHAPES[u8()]; d.land = u8(); d.rough = RECIPE_ROUGH[u8()]; d.seed = u32();
   d.preset = RECIPE_PRESETS[u8()] || null;
   const ss = u8(); d.sym = RECIPE_SYM[ss >> 4]; d.slot = RECIPE_SLOT[ss & 15];
@@ -6938,7 +7105,8 @@ function decodeRecipe(text) {
 function recipeSummary(d) {
   const shape = d.shape === 'classic' ? '经典地形' : `「${shapeMeta(d.shape)?.label || d.shape}」形态 · 种子 ${d.seed}`;
   const n = d.pl, mode = n >= 2 && n % 2 === 0 ? `${n / 2}v${n / 2}` : `${n} 人`;
-  return `${d.w}×${d.h} · ${SHAPE_THEMES[d.ts] || '模板' + d.ts}主题 · ${shape} · ${MIRROR_LABELS[d.mirror] || d.mirror} · ${mode} · 资源 ${d.rs}`;
+  const gs = Array.isArray(d.grid) ? d.grid.length : 5;
+  return `${d.w}×${d.h} · ${SHAPE_THEMES[d.ts] || '模板' + d.ts}主题 · ${shape} · ${MIRROR_LABELS[d.mirror] || d.mirror} · ${mode} · 资源 ${d.rs}${gs !== 5 ? ` · 网格 ${gs}×${gs}` : ''}`;
 }
 function applyRecipe(d) {
   const set = (id, val) => { const el = $(id); if (el && val != null && String(el.value) !== String(val)) { el.value = val; flashInput(id); } };
@@ -6946,7 +7114,7 @@ function applyRecipe(d) {
   set('players', d.pl); set('resources', d.rs);
   if (d.preset) { setPresetValue(d.preset); onTeamModeChange({ quiet: true }); }
   set('symmetryStrength', d.sym); set('slotOrder', d.slot);
-  renderGrid(d.grid);
+  renderGrid(d.grid, { resetHistory: true });
   S.nearRes = { enabled: d.near.enabled, perSpawn: d.near.perSpawn, min: d.near.min, max: Math.max(d.near.min, d.near.max) };
   $('nearResToggle').classList.toggle('on', S.nearRes.enabled); $('nearResToggle').setAttribute('aria-checked', String(S.nearRes.enabled));
   $('nearResFields').classList.toggle('dim', !S.nearRes.enabled);
@@ -7748,8 +7916,26 @@ function bindControls() {
   });
   document.querySelectorAll('[data-size]').forEach(b => b.onclick = () => { $('width').value = b.dataset.size; $('height').value = b.dataset.size; flashInput('width'); flashInput('height'); updateMirrorHint(); queuePrefs(); queueShapePreview(); });
   $('gridRandom').onclick = randomGrid;
-  $('gridInvert').onclick = () => { renderGrid(getGrid().map(r => r.map(v => v ? 0 : 1))); queuePrefs(); };
-  $('gridDefault').onclick = () => { renderGrid(); queuePrefs(); };
+  $('gridInvert').onclick = () => { gridPushUndo(); renderGrid(getGrid().map(r => r.map(v => v ? 0 : 1))); queuePrefs(); };
+  $('gridDefault').onclick = () => { gridPushUndo(); renderGrid(DEFAULT_GRID); queuePrefs(); };
+  // 3.31.0：网格编辑器控件（尺寸 / 画笔 / 橡皮 / 撤销重做 / 清空 / 指针绘制 / 悬停预览）
+  $('gridUndo').onclick = gridUndo;
+  $('gridRedo').onclick = gridRedo;
+  $('gridClear').onclick = gridClear;
+  $('gridBrush').onclick = () => setGridTool('brush');
+  $('gridErase').onclick = () => setGridTool('erase');
+  $('gridBrushSize').oninput = e => { S.gridBrushSize = clamp(Math.round(Number(e.target.value) || 1), 1, Math.min(10, (S.grid || DEFAULT_GRID).length)); syncGridUI(); };
+  $('gridSize').addEventListener('change', () => { const v = clamp(Math.round(Number($('gridSize').value) || GRID_MIN), GRID_MIN, GRID_MAX); $('gridSize').value = String(v); gridResize(v); });
+  const gridBox = $('grid');
+  gridBox.addEventListener('pointerdown', gridPointerDown);
+  gridBox.addEventListener('pointermove', gridPointerMove);
+  gridBox.addEventListener('pointerup', gridPointerEnd);
+  gridBox.addEventListener('pointercancel', gridPointerEnd);
+  gridBox.addEventListener('pointerleave', () => { if (!S.gridStroke) gridSetHover(null); });
+  gridBox.addEventListener('click', e => {
+    if (e.detail !== 0) return; // 键盘触发（Enter / 空格）时按格切换；指针绘制由 pointer 事件处理
+    const b = e.target.closest?.('.cell'); if (b) gridKeyboardToggle(Number(b.dataset.r), Number(b.dataset.c));
+  });
 
   $('generate').onclick = () => generate();
   $('bestOf').onclick = () => generateBestOf();

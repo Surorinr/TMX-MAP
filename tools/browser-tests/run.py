@@ -665,6 +665,88 @@ async def sec16(b, base):
     check('16 测试过程无页面错误', not pg.errors, str(pg.errors[:3]))
     await pg.context.close()
 
+async def sec17(b, base):
+    # —— 17. 3.31.0：可调海岸线网格编辑器（移植上游 GridEditor）+ 引擎细分次数修复 + 配方码 v5 ——
+    pg = await new_page(b, base)
+    await pg.wait_for_function("!document.getElementById('splash')", timeout=15000)
+    await pg.wait_for_timeout(300)
+    if await pg.evaluate("document.getElementById('animToggle').classList.contains('on')"): await pg.click('#animToggle')
+    await pg.locator('#gridSec').scroll_into_view_if_needed(); await pg.wait_for_timeout(200)
+    async def cell_box(i):
+        await pg.locator('#gridSec').scroll_into_view_if_needed(); await pg.wait_for_timeout(120)
+        return await pg.locator('#grid .cell').nth(i).bounding_box()
+    async def set_size(v):
+        await pg.evaluate("(v)=>{const e=document.getElementById('gridSize');e.value=String(v);e.dispatchEvent(new Event('change',{bubbles:true}))}", v)
+        await pg.wait_for_timeout(150)
+    # 17a 默认 5×5 + 悬停预览
+    n = await pg.evaluate("document.querySelectorAll('#grid .cell').length")
+    check('17a 默认网格仍为 5×5（25 格）', n == 25 and await pg.evaluate("document.getElementById('gridSize').value") == '5', str(n))
+    box = await cell_box(0); cx, cy = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    await pg.mouse.move(cx, cy); await pg.wait_for_timeout(120)
+    check('17b 悬停显示画笔落点预览', 'preview' in await pg.evaluate("document.querySelector('#grid .cell').className"))
+    # 17b 画笔点击水域 → 按 Y 轴对称涂成陆地 → 撤销 / 重做
+    before = await pg.evaluate("JSON.stringify(window.__tmx.S.grid)")
+    b1 = await cell_box(1)
+    await pg.mouse.click(b1['x'] + b1['width'] / 2, b1['y'] + b1['height'] / 2); await pg.wait_for_timeout(120)
+    g = await pg.evaluate("window.__tmx.S.grid")
+    check('17c 画笔点击水域方格并按 Y 轴对称涂成陆地', g[0][1] == 1 and g[0][3] == 1, json.dumps(g))
+    await pg.click('#gridUndo'); await pg.wait_for_timeout(120)
+    check('17d 撤销还原网格', await pg.evaluate("JSON.stringify(window.__tmx.S.grid)") == before)
+    await pg.click('#gridRedo'); await pg.wait_for_timeout(120)
+    g = await pg.evaluate("window.__tmx.S.grid")
+    check('17e 重做恢复修改', g[0][1] == 1 and g[0][3] == 1, json.dumps(g))
+    await pg.click('#gridUndo'); await pg.wait_for_timeout(100)
+    # 17f 尺寸 5→10：格心采样扩为 2×2 块；10→9→10 不漂移
+    await set_size(10)
+    g10 = await pg.evaluate("window.__tmx.S.grid")
+    check('17f 尺寸 5→10：100 格且按格心采样扩为 2×2 块', len(g10) == 10 and g10[0][:4] == [1, 1, 0, 0] and g10[2][:6] == [1, 1, 1, 1, 0, 0], str(g10[:3]))
+    check('17g 大网格切换紧凑样式（隐藏 ✓/✕ 字形）', await pg.evaluate("document.getElementById('grid').classList.contains('compact')"))
+    await set_size(9); await set_size(10)
+    check('17h 10→9→10 格心采样不漂移', await pg.evaluate("window.__tmx.S.grid") == g10)
+    # 17i 拖动绘制（一笔 = 一步撤销）+ 清空
+    await set_size(5); await pg.click('#gridClear'); await pg.wait_for_timeout(120)
+    check('17i 清空后全为水域', await pg.evaluate("window.__tmx.S.grid.flat().every(v=>v===0)"))
+    c0 = await cell_box(0); c4 = await cell_box(4)
+    await pg.mouse.move(c0['x'] + c0['width'] / 2, c0['y'] + c0['height'] / 2); await pg.mouse.down()
+    await pg.mouse.move(c4['x'] + c4['width'] / 2, c4['y'] + c4['height'] / 2, steps=8); await pg.mouse.up(); await pg.wait_for_timeout(120)
+    check('17j 拖动绘制连续涂满一行', all(v == 1 for v in await pg.evaluate("window.__tmx.S.grid[0]")))
+    await pg.click('#gridUndo'); await pg.wait_for_timeout(100)
+    check('17k 一次拖动只占一步撤销（整行一次还原）', await pg.evaluate("window.__tmx.S.grid.flat().every(v=>v===0)"))
+    # 17l 橡皮 + 预览色 + 随机模板对称
+    await pg.click('#gridRedo'); await pg.wait_for_timeout(100)
+    await pg.click('#gridErase'); await pg.wait_for_timeout(80)
+    await pg.mouse.move(c0['x'] + c0['width'] / 2, c0['y'] + c0['height'] / 2); await pg.wait_for_timeout(80)
+    check('17l 橡皮悬停预览使用擦除配色', 'preview-erase' in await pg.evaluate("document.querySelector('#grid .cell').className"))
+    await pg.mouse.click(c0['x'] + c0['width'] / 2, c0['y'] + c0['height'] / 2); await pg.wait_for_timeout(120)
+    ge = await pg.evaluate("window.__tmx.S.grid")
+    check('17m 橡皮点击擦除（含镜像）', ge[0][0] == 0 and ge[0][4] == 0, str(ge[0]))
+    await pg.click('#gridBrush'); await pg.click('#gridRandom'); await pg.wait_for_timeout(150)
+    sym = await pg.evaluate("(()=>{const g=window.__tmx.S.grid;const n=g.length;for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(g[r][c]!==g[r][n-1-c])return false;return g.flat().some(v=>v)})()")
+    check('17n 随机模板按当前对称模式联动', sym)
+    # 17o 配方码：5×5 保持旧版 29 字节（含 TMX1- 共 44 字符），12×12 写版本 5 并网格无损往返
+    rc = await pg.evaluate("""()=>{const T=window.__tmx;
+      const d5=T.recipeData(); d5.grid=[[1,0,1,0,1],[1,1,0,1,1],[1,0,1,0,1],[1,1,0,1,1],[1,0,1,0,1]];
+      const c5=T.encodeRecipe(d5), r5=T.decodeRecipe(c5);
+      const g12=Array.from({length:12},(_,r)=>Array.from({length:12},(_,c)=>((r*5+c*3)%7<3?1:0)));
+      const d12={...d5, grid:g12};
+      const c12=T.encodeRecipe(d12), r12=T.decodeRecipe(c12);
+      const b=c12.slice(5).replace(/-/g,'+').replace(/_/g,'/');
+      return {c5len:c5.length, r5ok:JSON.stringify(r5.data?.grid)===JSON.stringify(d5.grid), c12len:c12.length,
+        ver12:atob(b+'='.repeat((4-b.length%4)%4)).charCodeAt(0), r12ok:JSON.stringify(r12.data?.grid)===JSON.stringify(g12), err:r12.error||r5.error||null};}""")
+    check('17o 配方码：5×5 保持旧版 29 字节 / 44 字符（含 TMX1-）', rc['c5len'] == 44 and rc['r5ok'] and not rc['err'], str(rc))
+    check('17p 配方码：12×12 使用版本 5 且网格无损往返', rc['ver12'] == 5 and rc['r12ok'] and rc['c12len'] > 44, str(rc))
+    # 17q 项目载荷携带可变尺寸网格；10×10 网格真实生成地图
+    await set_size(10)
+    pj = await pg.evaluate("(()=>{const p=window.__tmx.projectPayload();return [p.grid.length,p.grid[0].length,p.params.grid.length]})()")
+    check('17q 项目载荷 / 参数携带可变尺寸网格', pj == [10, 10, 10], str(pj))
+    await pg.evaluate("""()=>{const s=(i,v)=>{const e=document.getElementById(i);e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}))};s('width',100);s('height',100);s('players',4);s('resources',8);s('mirror','vertical')}""")
+    await pg.evaluate("document.getElementById('generate').click()")
+    await pg.wait_for_function("!window.__tmx.S.locked && window.__tmx.S.snapshot && window.__tmx.S.lastTmx", timeout=60000)
+    st = await pg.evaluate("[window.__tmx.S.snapshot.meta.width, window.__tmx.S.snapshot.meta.height, window.__tmx.S.lastTmx.length, window.__tmx.S.snapshot.cc_positions.length]")
+    check('17r 10×10 网格真实生成地图成功', st[0] == 100 and st[1] == 100 and st[2] > 1000 and st[3] == 4, str(st))
+    check('3.31.0 网格编辑器测试无页面错误', not pg.errors, str(pg.errors[:3]))
+    await pg.context.close()
+
 async def main():
     srv = serve(); base = f'http://127.0.0.1:{srv.server_address[1]}/index.html?debug'
     async with async_playwright() as p:
@@ -673,6 +755,9 @@ async def main():
         launch_opts = {'args': ['--no-sandbox']}
         if browser_exe: launch_opts['executable_path'] = browser_exe
         b = await p.chromium.launch(**launch_opts)
+        if os.environ.get('ONLY') == '17':
+            await sec17(b, base); await b.close(); srv.shutdown()
+            print('SECTION 17 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
         if os.environ.get('ONLY') == '16':
             await sec16(b, base); await b.close(); srv.shutdown()
             print('SECTION 16 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
@@ -914,6 +999,7 @@ async def main():
         await sec14(b, base)
         await sec15(b, base)
         await sec16(b, base)
+        await sec17(b, base)
         await b.close()
     srv.shutdown()
     print('\nALL BROWSER TESTS PASSED' if not FAILED else f'\nBROWSER TESTS FAILED ({len(FAILED)}): {FAILED}')
