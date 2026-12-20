@@ -1,5 +1,5 @@
 /* =====================================================================
- * TMX MapForge Offline 3.32.0 · 设计系统（主题切换稳定性修复见 3.28.0；保存反馈优化见 3.30.0；网格编辑器见 3.31.0）
+ * TMX MapForge Offline 3.33.0 · 设计系统（主题切换稳定性修复见 3.28.0；保存反馈优化见 3.30.0；网格编辑器见 3.31.0 / 3.33.0）
  * 重写说明：旧版样式由 2.4/2.5/2.6/3.0/3.0.3/3.0.7 多轮覆盖叠加而成，颜色大量硬编码，
  * 「亮白」主题下工具栏/图例/小地图/遮罩/输入框仍是深色。现统一为 CSS 变量驱动的三套主题。
  * ===================================================================== */
@@ -814,7 +814,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,.section-title:foc
 .dice-btn.spin svg{animation:diceRoll .55s cubic-bezier(.3,1.4,.5,1)}
 @keyframes diceRoll{from{transform:rotate(-200deg) scale(.6)}to{transform:none}}
 #shapeSeedHint a{font-weight:700}
-#gridSec.dimmed .grid,#gridSec.dimmed .hint,#gridSec.dimmed .toolrow{opacity:.38;filter:grayscale(.6);pointer-events:none;transition:opacity .25s,filter .25s}
+#gridSec.dimmed .grid,#gridSec.dimmed .hint,#gridSec.dimmed .toolrow,#gridSec.dimmed .grid-editor-controls,#gridSec.dimmed .grid-brush-label{opacity:.38;filter:grayscale(.6);pointer-events:none;transition:opacity .25s,filter .25s}
 .coast-note{margin:0 0 8px;padding:8px 10px;border-radius:10px;font-size:12px;color:var(--text-2);background:color-mix(in srgb,var(--accent-2) 10%,transparent);border:1px dashed color-mix(in srgb,var(--accent-2) 45%,transparent)}
 @media(max-width:650px){
   .shape-grid{grid-template-columns:repeat(4,1fr);gap:6px}

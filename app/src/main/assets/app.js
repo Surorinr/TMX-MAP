@@ -104,8 +104,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.32.0';
-const PROJECT_FORMAT = 3320; // 3.32.0：导出的 TMX 为每个指挥中心附带同队起始建造者（项目载荷结构不变，旧项目照常读取）
+const APP_VERSION = '3.33.0';
+const PROJECT_FORMAT = 3330; // 3.33.0：网格编辑器修复 / 可访问性与多语言完善（项目载荷结构不变，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -223,7 +223,7 @@ const S = {
   spawnRev: 0,             // 3.15.0：出生点修订号（任何出生点历史变化 +1），用于判断 Toast「撤销」是否仍对应同一步
   history: [], redoHistory: [],
   brushValue: 1, brushSize: 3, brushErasing: false, hillMode: 'brush',
-  grid: null, gridUndo: [], gridRedo: [], gridTool: 'brush', gridBrushSize: 1, gridHover: null, gridStroke: null, // 3.31.0：海岸线网格编辑器状态
+  grid: null, gridUndo: [], gridRedo: [], gridTool: 'brush', gridBrushSize: 1, gridHover: null, gridStroke: null, gridPreview: null, gridPreviewCls: '', // 3.31.0：海岸线网格编辑器状态；3.33.0：预览增量更新记录
   polygons: [], drawingPolygon: null, selectedPolygonId: null, selectedEdgeIndex: null,
   polygonSeq: 1, polyUndo: [], polyRedo: [],
   randomResourceKeys: new Set(),
@@ -652,7 +652,7 @@ function gridFootprint(row, col, brushSize = S.gridBrushSize) {
 function renderGrid(g = DEFAULT_GRID, { resetHistory = false } = {}) {
   S.grid = normalizeGrid(g);
   if (resetHistory) { S.gridUndo = []; S.gridRedo = []; }
-  S.gridHover = null; S.gridStroke = null;
+  S.gridHover = null; S.gridStroke = null; S.gridPreview = null; S.gridPreviewCls = '';
   const size = S.grid.length, box = $('grid');
   box.style.setProperty('--grid-size', size);
   box.classList.toggle('compact', size > 8);
@@ -719,12 +719,23 @@ function syncGridUI() {
   if (c) c.disabled = !g.some(row => row.some(v => v));
   gridUpdatePreview();
 }
+/* 3.33.0：预览改为增量更新——只切换「上一次预览」与「本次预览」的差集，
+ * 30×30 网格 + 10 格画笔时每次指针移动最多涉及几百个方格，避免整格重建 classList 造成拖动掉帧。 */
 function gridUpdatePreview() {
   const box = $('grid'); if (!box) return;
-  box.querySelectorAll('.cell.preview,.cell.preview-erase').forEach(b => b.classList.remove('preview', 'preview-erase'));
-  if (!S.gridHover) return;
+  const size = (S.grid || DEFAULT_GRID).length;
   const cls = S.gridTool === 'erase' ? 'preview-erase' : 'preview';
-  for (const [y, x] of gridFootprint(S.gridHover.row, S.gridHover.col)) gridCellEl(y, x)?.classList.add(cls);
+  let prev = S.gridPreview || new Set();
+  if (S.gridPreviewCls && S.gridPreviewCls !== cls) {
+    for (const i of prev) box.children[i]?.classList.remove('preview', 'preview-erase');
+    prev = new Set(); S.gridPreview = prev;
+  }
+  S.gridPreviewCls = cls;
+  const next = new Set();
+  if (S.gridHover) for (const [y, x] of gridFootprint(S.gridHover.row, S.gridHover.col)) next.add(y * size + x);
+  for (const i of prev) if (!next.has(i)) box.children[i]?.classList.remove('preview', 'preview-erase');
+  for (const i of next) if (!prev.has(i)) { const el = box.children[i]; if (el) { el.classList.remove('preview', 'preview-erase'); el.classList.add(cls); } }
+  S.gridPreview = next;
 }
 function gridSetHover(cell) {
   if (S.gridHover?.row === cell?.row && S.gridHover?.col === cell?.col) return;
@@ -742,9 +753,18 @@ function gridPaintAt(row, col) {
   }
   if (changed) { st.changed = true; gridUpdatePreview(); }
 }
+/* 3.33.0：优先取指针下的方格；落在方格间隙或容器边缘时按网格几何反推最近的格子（与上游「按下间隙也能起笔」一致） */
 function gridCellFromPoint(x, y) {
   const el = document.elementFromPoint(x, y)?.closest?.('#grid .cell');
-  return el ? { row: Number(el.dataset.r), col: Number(el.dataset.c) } : null;
+  if (el) return { row: Number(el.dataset.r), col: Number(el.dataset.c) };
+  const box = $('grid'); if (!box) return null;
+  const rect = box.getBoundingClientRect();
+  if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return null;
+  const size = (S.grid || DEFAULT_GRID).length, cs = getComputedStyle(box);
+  const padL = parseFloat(cs.paddingLeft) || 0, padR = parseFloat(cs.paddingRight) || 0, padT = parseFloat(cs.paddingTop) || 0, padB = parseFloat(cs.paddingBottom) || 0;
+  const w = rect.width - padL - padR, h = rect.height - padT - padB;
+  if (w <= 0 || h <= 0) return null;
+  return { row: clamp(Math.floor((y - rect.top - padT) / h * size), 0, size - 1), col: clamp(Math.floor((x - rect.left - padL) / w * size), 0, size - 1) };
 }
 function gridPointerDown(e) {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -764,6 +784,8 @@ function gridPointerEnd(e) {
   const st = S.gridStroke;
   if (!st) return;
   S.gridStroke = null;
+  // 3.33.0：拖到网格外松开时清掉残留的落点预览（指针捕获期间 pointerleave 不会更新悬停格）
+  if (e.pointerType !== 'touch') gridSetHover(gridCellFromPoint(e.clientX, e.clientY));
   if (!st.changed) { syncGridUI(); return; }
   S.gridUndo.push(st.before);
   if (S.gridUndo.length > 200) S.gridUndo.shift();
@@ -5566,6 +5588,9 @@ function syncShapeUI() {
   $('shapeDetail').hidden = !on;
   $('gridSec').classList.toggle('dimmed', on);
   $('gridSec').querySelector('.coast-note').hidden = !on;
+  // 3.33.0：形态模式下整块网格编辑区不可交互（含新控件；inert 同时阻止键盘 Tab 进入）
+  const gridBody = $('gridSec').querySelector('.card-body > div');
+  if (gridBody) gridBody.inert = on;
   $('shapeLand').value = shapeState.land; $('shapeLandText').textContent = shapeState.land + '%';
   $('shapeRough').value = shapeState.rough;
   $('shapeAuto').classList.toggle('on', shapeState.auto); $('shapeAuto').setAttribute('aria-checked', String(shapeState.auto));
@@ -7968,7 +7993,7 @@ function bindControls() {
   });
   ['width', 'height', 'heightLevels', 'oceanLevels', 'players', 'resources', 'tileset', 'mirror', 'symmetryStrength', 'slotOrder', 'mapName'].forEach(id => {
     const el = $(id);
-    const fn = () => { queuePrefs(); if (['players', 'mirror', 'width', 'height', 'symmetryStrength'].includes(id)) updateMirrorHint(); if (id === 'players') syncPresetFromPlayers(); };
+    const fn = () => { queuePrefs(); if (['players', 'mirror', 'width', 'height', 'symmetryStrength'].includes(id)) updateMirrorHint(); if (id === 'players') syncPresetFromPlayers(); if (id === 'mirror') gridUpdatePreview(); };
     el.addEventListener('change', fn); el.addEventListener('input', fn);
   });
   // 3.14.0：除失焦外，「回车 / 确认」（change）时也立刻约束，生成前再统一约束一次（见 normalizeParamInputs）

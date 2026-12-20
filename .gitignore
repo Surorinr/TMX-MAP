@@ -69,6 +69,7 @@ desktop/gen/
 NotTiled-master/
 .trae-html-share-packages/
 .workbuddy/
+.screenshots/
 __pycache__/
 *.pyc
 original-rust-map-gen/target/

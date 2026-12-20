@@ -2,7 +2,7 @@
 """
 TMX MapForge Offline · 真实浏览器回归测试（3.14.0 新增，3.15.0 扩充第 9 节，3.16.0 扩充第 10 节：动态主题，
 3.17.0 扩充第 11 节：第十五轮审查修复 + 配方码 / 实时体检徽章 / 触屏放大镜 / 专注模式 / 视图截图；3.28.0 扩充第 16 节主题快速连切回归；
-3.31.0 扩充第 17 节可调海岸线网格编辑器；3.32.0 扩充第 18 节起始建造者）
+3.31.0 扩充第 17 节可调海岸线网格编辑器；3.32.0 扩充第 18 节起始建造者；3.33.0 扩充第 19 节网格编辑器修复 / 多语言 / 手机布局 / 50+ 人边界）
 
 用 Playwright + Chromium 加载 assets 目录里的真实前端，点击真实按钮、跑真实的 WASM 引擎，
 断言 3.14.0 修复的缺陷与新增功能。与 tools/smoke-test.mjs（只检查静态资源）互补。
@@ -796,6 +796,80 @@ async def sec18(b, base):
     check('3.32.0 起始建造者测试无页面错误', not pg.errors, str(pg.errors[:3]))
     await pg.context.close()
 
+async def sec19(b, base):
+    # —— 19. 3.33.0：网格编辑器修复 / 可访问性与多语言 / 手机布局 / 50+ 人建造者边界 ——
+    pg = await new_page(b, base)
+    await pg.wait_for_function("!document.getElementById('splash')", timeout=15000)
+    await pg.wait_for_timeout(300)
+    if await pg.evaluate("document.getElementById('animToggle').classList.contains('on')"): await pg.click('#animToggle')
+    await pg.locator('#gridSec').scroll_into_view_if_needed(); await pg.wait_for_timeout(200)
+    # 19a 方格间隙按下也能落笔（按网格几何反推最近格）
+    await pg.click('#gridClear'); await pg.wait_for_timeout(100)
+    b0 = await pg.locator('#grid .cell').nth(0).bounding_box()
+    b1 = await pg.locator('#grid .cell').nth(1).bounding_box()
+    await pg.mouse.click((b0['x'] + b0['width'] + b1['x']) / 2, b0['y'] + b0['height'] / 2); await pg.wait_for_timeout(120)
+    g = await pg.evaluate("window.__tmx.S.grid")
+    check('19a 点在两格间隙也能落笔（几何反推最近格 + 镜像）', any(v == 1 for row in g for v in row), str(g[0]))
+    # 19b 拖出网格外松开不残留落点预览
+    await pg.click('#gridClear'); await pg.wait_for_timeout(100)
+    c0 = await pg.locator('#grid .cell').nth(0).bounding_box()
+    await pg.mouse.move(c0['x'] + c0['width'] / 2, c0['y'] + c0['height'] / 2); await pg.mouse.down()
+    await pg.mouse.move(c0['x'] - 120, c0['y'] - 120, steps=4); await pg.mouse.up(); await pg.wait_for_timeout(150)
+    nprev = await pg.evaluate("document.querySelectorAll('#grid .cell.preview,#grid .cell.preview-erase').length")
+    check('19b 拖出网格外松开后不残留落点预览', nprev == 0, str(nprev))
+    # 19c 预览增量更新（旧格清除 / 新格高亮 / 切换橡皮颜色）
+    await pg.evaluate("()=>{const e=document.getElementById('gridSize');e.value='10';e.dispatchEvent(new Event('change',{bubbles:true}))}")
+    await pg.wait_for_timeout(150); await pg.locator('#gridSec').scroll_into_view_if_needed(); await pg.wait_for_timeout(120)
+    c5 = await pg.locator('#grid .cell').nth(12).bounding_box(); c6 = await pg.locator('#grid .cell').nth(77).bounding_box()
+    await pg.mouse.move(c5['x'] + c5['width'] / 2, c5['y'] + c5['height'] / 2); await pg.wait_for_timeout(100)
+    p1 = await pg.evaluate("[...document.querySelectorAll('#grid .cell.preview')].map(x=>x.dataset.r+','+x.dataset.c)")
+    await pg.mouse.move(c6['x'] + c6['width'] / 2, c6['y'] + c6['height'] / 2); await pg.wait_for_timeout(100)
+    p2 = await pg.evaluate("[...document.querySelectorAll('#grid .cell.preview')].map(x=>x.dataset.r+','+x.dataset.c)")
+    await pg.evaluate("document.getElementById('gridErase').click()"); await pg.wait_for_timeout(100)
+    pe = await pg.evaluate("[...document.querySelectorAll('#grid .cell.preview-erase')].map(x=>x.dataset.r+','+x.dataset.c)")
+    await pg.evaluate("document.getElementById('gridBrush').click()"); await pg.wait_for_timeout(100)
+    check('19c 悬停预览增量更新（旧格清除 / 新格高亮 / 橡皮换色）', p1 == ['1,2', '1,7'] and p2 == ['7,2', '7,7'] and pe == ['7,2', '7,7'], f'{p1} {p2} {pe}')
+    # 19d 地形形态模式下网格编辑区整体禁用（dimmed + inert + pointer-events none）
+    await pg.evaluate("window.__tmx.selectShape('island', false)"); await pg.wait_for_timeout(200)
+    r = await pg.evaluate("(()=>{const body=document.querySelector('#gridSec .card-body > div');const ctl=document.querySelector('#gridSec .grid-editor-controls');return [document.getElementById('gridSec').classList.contains('dimmed'), body.inert===true, getComputedStyle(ctl).pointerEvents]})()")
+    check('19d 地形形态模式下网格编辑区整体禁用（dimmed + inert + pointer-events none）', r == [True, True, 'none'], str(r))
+    await pg.evaluate("window.__tmx.selectShape('classic', false)"); await pg.wait_for_timeout(200)
+    r2 = await pg.evaluate("(()=>{const body=document.querySelector('#gridSec .card-body > div');return [document.getElementById('gridSec').classList.contains('dimmed'), body.inert===true]})()")
+    check('19e 切回经典后网格编辑区恢复可用', r2 == [False, False], str(r2))
+    # 19f 英文界面：网格控件 / 提示 / 方格无障碍标签均已翻译
+    await pg.evaluate("window.I18N.set('en')"); await pg.wait_for_timeout(400)
+    r3 = await pg.evaluate("(()=>{const cell=document.querySelector('#grid .cell');const hint=document.querySelector('#gridSec .hint');const sz=document.getElementById('gridSize');return [cell.getAttribute('aria-label'), hint.textContent.trim().slice(0,40), sz.getAttribute('aria-label'), document.querySelector('#gridSec .grid-size-field span').textContent]})()")
+    check('19f 英文界面：网格控件 / 提示 / 方格无障碍标签均已翻译', r3[0] in ('Coastline cell 1,1: land', 'Coastline cell 1,1: water') and 'Click or drag' in r3[1] and r3[2] == 'Grid size (5 to 30)' and r3[3] == 'Grid size', str(r3))
+    await pg.evaluate("window.I18N.set('zh-CN')"); await pg.wait_for_timeout(300)
+    # 19g 60 人边界：扩展指挥中心瓦片集（firstgid 401）且只为 0–49 号槽位放建造者
+    await pg.click('#gridDefault'); await pg.wait_for_timeout(100)
+    await gen(pg, w=140, players=4, mirror='vertical', res=8)
+    r4 = await pg.evaluate("""(async()=>{const T=window.__tmx; const hm=T.S.snapshot.matrices.height_map, rows=hm.shape[0], cols=hm.shape[1], data=hm.data;
+      const im=T.S.snapshot.matrices.items_matrix?.data; const pos=[];
+      for(let r=6;r<rows-6 && pos.length<60;r+=6) for(let c=6;c<cols-6 && pos.length<60;c+=6){const i=r*cols+c; if(data[i]>0 && (!im||im[i]===0) && !pos.some(p=>Math.max(Math.abs(p[0]-r),Math.abs(p[1]-c))<6)) pos.push([r,c]);}
+      if(pos.length<60) return {skip:pos.length};
+      const out=await T.patchTmxUnits(T.S.lastTmx, pos); const xml=new TextDecoder().decode(out.tmx);
+      const m=xml.match(/<layer[^>]*name="Units"[^>]*>\\s*<data([^>]*)>([\\s\\S]*?)<\\/data>/);
+      let raw=Uint8Array.from(atob(m[2].trim()),c=>c.charCodeAt(0));
+      if(/compression="gzip"/.test(m[1])) raw=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      const u=new Uint32Array(raw.buffer); let cc=0,bd=0; for(const v of u){const g=v&0x1fffffff; if((g>=101&&g<=150)||(g>=401&&g<=450))cc++; if(g>=351&&g<=400)bd++;}
+      const ext=xml.match(/<tileset[^>]*firstgid="(\\d+)"[^>]*name="50pCommandCenter_ext1"/);
+      return {n:pos.length, cc, bd, ext: ext?Number(ext[1]):0, changed:out.changed};})()""")
+    check('19g 60 人边界：补 _ext 瓦片集（firstgid 401）、60 个指挥中心、仅 team 0–49 有建造者', r4.get('cc') == 60 and 45 <= r4.get('bd', 0) <= 50 and r4.get('ext') == 401, str(r4))
+    check('3.33.0 测试过程无页面错误', not pg.errors, str(pg.errors[:3]))
+    await pg.context.close()
+    # 19h 360px 手机侧栏：网格编辑器控件不溢出
+    ctx = await b.new_context(viewport={'width': 360, 'height': 740}, locale='zh-CN', has_touch=True)
+    mp = await ctx.new_page(); await mp.goto(base)
+    await mp.wait_for_function("window.__tmx && window.__tmx.S", timeout=20000)
+    await mp.wait_for_function("!document.getElementById('splash')", timeout=15000)
+    await mp.click('#menuBtn'); await mp.wait_for_timeout(500)
+    await mp.locator('#gridSec').scroll_into_view_if_needed(); await mp.wait_for_timeout(300)
+    r5 = await mp.evaluate("""(()=>{const sec=document.getElementById('gridSec');const body=sec.querySelector('.card-body > div');const ctl=sec.querySelector('.grid-editor-controls');const grid=document.getElementById('grid');
+      return {secOver: sec.scrollWidth - sec.clientWidth, bodyOver: body.scrollWidth - body.clientWidth, ctlRight: ctl.getBoundingClientRect().right, bodyRight: body.getBoundingClientRect().right, gridW: grid.getBoundingClientRect().width}})()""")
+    check('19h 360px 手机侧栏：网格编辑器控件不溢出', r5['secOver'] <= 1 and r5['bodyOver'] <= 1 and r5['ctlRight'] <= r5['bodyRight'] + 1 and r5['gridW'] > 100, str(r5))
+    await ctx.close()
+
 async def main():
     srv = serve(); base = f'http://127.0.0.1:{srv.server_address[1]}/index.html?debug'
     async with async_playwright() as p:
@@ -804,6 +878,9 @@ async def main():
         launch_opts = {'args': ['--no-sandbox']}
         if browser_exe: launch_opts['executable_path'] = browser_exe
         b = await p.chromium.launch(**launch_opts)
+        if os.environ.get('ONLY') == '19':
+            await sec19(b, base); await b.close(); srv.shutdown()
+            print('SECTION 19 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
         if os.environ.get('ONLY') == '18':
             await sec18(b, base); await b.close(); srv.shutdown()
             print('SECTION 18 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
@@ -1053,6 +1130,7 @@ async def main():
         await sec16(b, base)
         await sec17(b, base)
         await sec18(b, base)
+        await sec19(b, base)
         await b.close()
     srv.shutdown()
     print('\nALL BROWSER TESTS PASSED' if not FAILED else f'\nBROWSER TESTS FAILED ({len(FAILED)}): {FAILED}')

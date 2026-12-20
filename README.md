@@ -8,9 +8,23 @@
 
 ---
 
-**版本：3.32.0**（Android：`3.32.0-offline` / versionCode **46**　｜　PC：`3.32.0`）　｜　上一版本：3.31.0（versionCode 45）
+**版本：3.33.0**（Android：`3.33.0-offline` / versionCode **47**　｜　PC：`3.33.0`）　｜　上一版本：3.32.0（versionCode 46）
 
-> **3.32.0 本轮更新摘要：起始建造者（移植上游 cf837daa）· 蓝图更新 · 出生点编辑后建造者自动跟随**
+> **3.33.0 本轮更新摘要：网格编辑器修复 · 可访问性与多语言完善 · 50+ 人边界验证**
+>
+> - **修复间隙落笔**：点在海岸线方格之间的间隙时按网格几何反推最近格，不再无响应（对齐上游「按下间隙也能起笔」）。
+> - **修复残留预览**：拖出网格外松开鼠标后清除残留落点预览；切换画笔 / 橡皮时旧预览配色立即切换。
+> - **预览性能优化**：悬停落点预览改为差量更新，只切换新旧足迹差集（30×30 网格 + 10 格画笔不再整格重建 classList）。
+> - **形态模式禁用完善**：地形形态激活时新增的网格控件一并变灰不可点，并用 `inert` 阻止键盘 Tab 进入网格编辑区。
+> - **多语言与无障碍**：方格无障碍标签「海岸线方格 N,M：陆地 / 水域」新增 7 种语言翻译；英文界面下网格控件 / 提示 / aria-label 全部翻译。
+> - **边界与回归**：新增第 19 节浏览器回归 9 项（含 60 人边界：自动补 `_ext` 瓦片集 firstgid 401、60 个指挥中心、仅 team 0–49 有建造者；360px 手机侧栏不溢出）；`.gitignore` 排除 `.screenshots/`。
+> - **版本**：Android `3.33.0-offline` / versionCode `47`，PC `3.33.0`，前端项目记录版本 `3330`。
+>
+> 完整实现与验证见下方「3.33.0 更新说明」。上一版本保留在「3.32.0 更新说明」。
+
+---
+
+> **3.32.0 更新摘要：起始建造者（移植上游 cf837daa）· 蓝图更新 · 出生点编辑后建造者自动跟随**
 >
 > - **参考上游新特性**：5 份内置蓝图加入 `starting_builders` 瓦片集（firstgid 351，50 格，`unit="builder"` + `team=0..49`，内嵌贴图与上游一致）；Rust 引擎 `write_tmx` 在导出时为每个指挥中心在附近空地放置同队起始建造者（优先地图内侧 5 格，避开水面、资源池与其他单位）。
 > - **离线版适配完善**：离线版的智能布点 / 大图分步 / 地形形态模板由 JS 侧放置出生点，引擎写 TMX 时 Units 图层还是空的；现在 `patchTmxUnits` 会按与 Rust 相同的落点规则重建建造者，增删 / 移动出生点后建造者自动跟随槽位，重复同步保持幂等（不会无谓重压缩 TMX）。
@@ -54,6 +68,51 @@
 > - **版本**：Android `3.28.0-offline` / versionCode `42`，PC `3.28.0`，前端项目记录版本 `3280`。
 >
 > 完整修复思路、实现方法和测试结果见下方「3.28.0 更新说明」；上一版本说明保留在「3.27.0 更新说明」。
+
+---
+
+## 3.33.0 更新说明
+
+本轮针对 3.31.0 引入的网格编辑器与 3.32.0 的起始建造者做缺陷修复、性能优化与可访问性完善，并验证 50 人以上边界；未改动地形生成算法与 TMX 数据结构。
+
+### 一、发现并修复的问题
+
+1. **方格间隙按下无响应**：3.31.0 的 `gridCellFromPoint` 只依赖 `document.elementFromPoint` 命中 `.cell`，点在 2px 间隙或容器边缘时返回 `null`，无法起笔。现在优先取命中格，未命中且落点在网格矩形内时按内容区（扣除内边距）几何反推最近格并夹取到 `[0, size-1]`。
+2. **拖出网格外松开残留预览**：指针捕获期间 `pointerleave` 不更新悬停格，拖到网格外松开后最后一个格子的高亮预览会残留。现在 `gridPointerEnd` 在松开时按指针位置刷新悬停格（网格外 → `null`）。
+3. **切换画笔 / 橡皮时预览配色不刷新**：差量更新只比较索引集合，工具切换后同一批格子的旧 class 不会移除。现在记录 `S.gridPreviewCls`，工具配色变化时先清掉旧 class 再重建预览。
+4. **形态模式下新控件仍可操作**：`#gridSec.dimmed` 的 CSS 只覆盖 `.grid` / `.hint` / `.toolrow`，新增的尺寸 / 工具 / 撤销行与画笔大小滑块既不变灰也仍可点击。现在补齐选择器，并在 `syncShapeUI` 对网格卡片内容设置 `inert`（同时阻止键盘 Tab 进入；不支持 `inert` 的旧 WebView 仍有 `pointer-events:none` 兜底）。
+5. **多语言缺口**：方格无障碍标签仍为中文，非中文界面读屏会混读。新增两条 i18n 句式（陆地 / 水域各 7 种语言），英文界面下网格尺寸、画笔 / 橡皮、提示语与 aria-label 全部翻译。
+6. **`.screenshots/` 未忽略**：本地截图目录可能被误提交，已加入 `.gitignore`。
+
+### 二、优化与完善
+
+| 文件 | 修改 | 目的 |
+|---|---|---|
+| `app/src/main/assets/app.js` | `gridUpdatePreview` 改为差量更新（`S.gridPreview` / `S.gridPreviewCls`）；`gridCellFromPoint` 增加几何反推；`gridPointerEnd` 松开时刷新悬停；`syncShapeUI` 设置 `inert`；`mirror` 变更时刷新预览 | 修复上述 1–4，并降低大网格拖动时的 DOM 操作量 |
+| `app/src/main/assets/style.css` | `#gridSec.dimmed` 增加 `.grid-editor-controls` / `.grid-brush-label` | 形态模式下新控件与旧控件一致变灰不可点 |
+| `tools/i18n/engine.js`、`tools/i18n/part1.txt`、`app/src/main/assets/i18n.js` | 新增方格无障碍标签句式与网格控件词条并重建词典 | 9 种语言界面完整翻译 |
+| `tools/browser-tests/run.py` | 新增第 19 节（9 项）：间隙落笔、拖出清残留、预览增量 / 换色、形态模式禁用与恢复、英文界面翻译、60 人边界、360px 手机侧栏不溢出 | 把本轮修复固化为回归 |
+| `tools/smoke-test.mjs` | 版本锚点升级到 3.33.0 / versionCode 47 / PROJECT_FORMAT 3330，新增 3.33.0 修复锚点与 `.gitignore` 隐私检查 | 防止版本滚动遗漏 |
+| `.gitignore` | 增加 `.screenshots/` | 避免本地截图进入版本库 |
+
+### 三、兼容性与行为边界
+
+- **旧数据**：项目文件、偏好、参数方案、配方码格式均不变（`PROJECT_FORMAT = 3330` 仅版本标记），3.30.0–3.32.0 的项目 / 配方码照常读取。
+- **50+ 人**：60 人测试中 `extendCcTileset` 追加 `50pCommandCenter_ext1`（firstgid 401，容量 100），60 个指挥中心全部写入；`starting_builders` 瓦片集只有 team 0–49 的 50 个瓦片，50 号之后槽位不放置建造者（与上游一致）。
+- **形态模式**：网格编辑区整体 `inert`，不再只是视觉变灰；切回「经典」后恢复。
+- **性能**：预览差量更新只触及新旧足迹的差集；在 30×30 网格 + 10 格画笔（镜像后可达数百格）下每次指针移动的 DOM 操作从「全清 + 全加」降为仅变化格。
+
+### 四、本轮验证与构建
+
+| 检查 | 本轮执行结果 |
+|---|---|
+| `node --check app/src/main/assets/app.js`、`worker.js`、`desktop-bridge.js`、`i18n.js`、`tools/smoke-test.mjs`；`python -m py_compile tools/browser-tests/run.py` | **通过** |
+| `node tools/smoke-test.mjs` | **通过**：含 3.33.0 版本 / 网格修复 / 多语言 / `.gitignore` 检查 |
+| `node tools/land-ratio-test.js` / `shape-sweep.js` / `preview-consistency-test.js` / `near-res-tests/run_all.js` | **通过**：比例 / 镜像 / 1080 组形态 / 14 组预览一致性 / TMX / 对称 / 确定性全部通过 |
+| Playwright + Chrome 全量浏览器回归 | **通过：173 项检查，0 失败**（新增第 19 节 9 项全部通过） |
+| Android 构建（JDK 17 / Gradle 8.10.2 / AGP 8.7.3） | **通过**：`./gradlew :app:assembleRelease :app:assembleDebug --no-daemon` → `BUILD SUCCESSFUL`；`app-release.apk`（4,414,952 字节，签名校验通过，versionCode 47 / versionName 3.33.0-offline）与 `app-debug.apk`（4,998,003 字节，同版本） |
+| PC 构建（Rust 1.98.1 / Tauri 2.12.4） | **通过**：`cargo build --release` → `desktop/target/release/tmx-mapforge.exe`（4,771,328 字节，文件版本 3.33.0）；`cargo tauri build` 产出 `TMXMapForge_3.33.0_x64-setup.exe`（2,655,251 字节）与 `TMXMapForge_3.33.0_x64_en-US.msi`（3,276,800 字节） |
+| 发布 | GitHub `Surorinr/TMX-MAP` 推送源码（main + 标签 v3.31.0 / v3.32.0 / v3.33.0），并在 Release `v3.33.0` 上传 APK / PC exe / NSIS / MSI；签名文件与本地配置均未进入版本库 |
 
 ---
 
