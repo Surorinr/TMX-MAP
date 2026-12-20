@@ -104,8 +104,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.31.0';
-const PROJECT_FORMAT = 3310; // 3.31.0：海岸线网格模板支持 5–30 可调尺寸（项目载荷的 grid 字段本就是二维数组，旧项目照常读取）
+const APP_VERSION = '3.32.0';
+const PROJECT_FORMAT = 3320; // 3.32.0：导出的 TMX 为每个指挥中心附带同队起始建造者（项目载荷结构不变，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -3454,6 +3454,46 @@ function ccExtendableCap(cc = ccMapFor()) {
   const ok = cc.source === 'default' || (cc.source === 'props' && cc.primary && !cc.primary.external);
   return ok ? MAX_SPAWN_POINTS : cc.capacity;
 }
+/* 3.32.0：起始建造者（移植自上游 cf837daa）——从 TMX 瓦片集里找 unit=builder + team 的瓦片，建立 team ↔ GID 映射。
+ * 引擎在 run_finalize 写出 TMX 时会为每个指挥中心放置同队建造者；但离线版的「智能布点 / 大图分步 / 形态模板」由 JS 放置出生点，
+ * 引擎写 TMX 时 Units 图层还是空的，建造者要等 JS 写回出生点时才补上。这里在 patchTmxUnits 里按与 Rust 完全相同的规则
+ * 重新对齐建造者：清掉旧建造者 → 为每个有效槽位在指挥中心附近找一块空地放同队建造者（增删 / 移动出生点后也会自动跟随）。 */
+function buildBuilderMap(xmlHead) {
+  const teamGid = new Map(), gidTeam = new Map();
+  for (const ts of parseTilesets(xmlHead || '')) {
+    for (const [id, p] of ts.tiles) {
+      if (!/^\s*builder\s*$/i.test(String(p.unit ?? ''))) continue;
+      const team = Number(p.team);
+      if (!Number.isInteger(team) || team < 0 || teamGid.has(team)) continue;
+      const g = ts.firstgid + id;
+      teamGid.set(team, g); gidTeam.set(g, team);
+    }
+  }
+  if (!teamGid.size) return null;
+  return { teamGid, gidTeam, maxTeam: Math.max(...teamGid.keys()) };
+}
+/** 与 Rust find_builder_position 相同的偏移优先级：优先指挥中心朝向地图内侧 5 格处，其次向四周扩展；只考虑距中心 ≥3 的格子 */
+function findBuilderCell(units, rows, cols, height, items, centerRow, centerCol) {
+  const inward = centerRow <= Math.floor(rows / 2) ? 1 : -1;
+  const offsets = [];
+  for (let ro = -12; ro <= 12; ro++) for (let co = -12; co <= 12; co++) {
+    if (Math.max(Math.abs(ro), Math.abs(co)) < 3) continue;
+    offsets.push([Math.abs(ro - inward * 5) * 2 + Math.abs(co), ro, co]);
+  }
+  offsets.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  const total = rows * cols;
+  const hOk = height?.data && height.data.length === total, iOk = items?.data && items.data.length === total;
+  for (const [, ro, co] of offsets) {
+    const r = centerRow + ro, c = centerCol + co;
+    if (r < 0 || c < 0 || r >= rows || c >= cols) continue;
+    const i = r * cols + c;
+    if ((units[i] & 0x1fffffff) !== 0) continue;
+    if (hOk && height.data[i] <= 0) continue;
+    if (iOk && items.data[i] !== 0) continue;
+    return i;
+  }
+  return -1;
+}
 async function patchTmxUnits(tmx, positions) {
   let xml = new TextDecoder().decode(tmx);
   let extended = 0;
@@ -3470,6 +3510,28 @@ async function patchTmxUnits(tmx, positions) {
     const g = units[i] & 0x1fffffff;
     const target = want.has(i) ? want.get(i) : (g && cc.isCc(g) ? 0 : units[i]);
     if (units[i] !== target) { units[i] = target; changed = true; }
+  }
+  // 3.32.0：重建起始建造者（每个槽位 team t 一个同队建造者；没有该瓦片集的第三方 TMX 自动跳过）
+  const bm = buildBuilderMap(tmxHeadXml(xml));
+  if (bm) {
+    const beforeUnits = units.slice();
+    for (let i = 0; i < units.length; i++) {
+      const g = units[i] & 0x1fffffff;
+      if (g && bm.gidTeam.has(g)) units[i] = 0;
+    }
+    const hm = getMatrix('height_map'), im = getMatrix('items_matrix');
+    const maxTeam = Math.min(positions.length, cap, bm.maxTeam + 1);
+    for (let t = 0; t < maxTeam; t++) {
+      const gid = bm.teamGid.get(t); if (!gid) continue;
+      const p = positions[t], cr = Math.round(p[0]), cc2 = Math.round(p[1]);
+      if (cr < 0 || cc2 < 0 || cr >= rows || cc2 >= cols) continue;
+      const idx = findBuilderCell(units, rows, cols, hm, im, cr, cc2);
+      if (idx >= 0) units[idx] = gid;
+    }
+    // 只有结果真的和原来不同才算修改，避免每次写回都无谓地重压缩 TMX
+    let builderChanged = false;
+    for (let i = 0; i < units.length; i++) if (units[i] !== beforeUnits[i]) { builderChanged = true; break; }
+    if (builderChanged) changed = true; else units.set(beforeUnits);
   }
   const truncated = positions.length > cap ? cap : 0;
   if (extended) changed = true; // 3.19.0：补了瓦片集，即使 Units 图层碰巧未变也要写回

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 TMX MapForge Offline · 真实浏览器回归测试（3.14.0 新增，3.15.0 扩充第 9 节，3.16.0 扩充第 10 节：动态主题，
-3.17.0 扩充第 11 节：第十五轮审查修复 + 配方码 / 实时体检徽章 / 触屏放大镜 / 专注模式 / 视图截图；3.28.0 扩充第 16 节主题快速连切回归）
+3.17.0 扩充第 11 节：第十五轮审查修复 + 配方码 / 实时体检徽章 / 触屏放大镜 / 专注模式 / 视图截图；3.28.0 扩充第 16 节主题快速连切回归；
+3.31.0 扩充第 17 节可调海岸线网格编辑器；3.32.0 扩充第 18 节起始建造者）
 
 用 Playwright + Chromium 加载 assets 目录里的真实前端，点击真实按钮、跑真实的 WASM 引擎，
 断言 3.14.0 修复的缺陷与新增功能。与 tools/smoke-test.mjs（只检查静态资源）互补。
@@ -747,6 +748,54 @@ async def sec17(b, base):
     check('3.31.0 网格编辑器测试无页面错误', not pg.errors, str(pg.errors[:3]))
     await pg.context.close()
 
+async def sec18(b, base):
+    # —— 18. 3.32.0：起始建造者（移植上游 cf837daa / 7cb6f532）——
+    pg = await new_page(b, base)
+    if await pg.evaluate("document.getElementById('animToggle').classList.contains('on')"): await pg.click('#animToggle')
+    await gen(pg, w=120, players=10, mirror='vertical', res=12)
+    UNITS_JS = """async()=>{const T=window.__tmx; const xml=new TextDecoder().decode(T.S.lastTmx);
+      const m=xml.match(/<layer[^>]*name="Units"[^>]*>\\s*<data([^>]*)>([\\s\\S]*?)<\\/data>/);
+      let raw=Uint8Array.from(atob(m[2].trim()),c=>c.charCodeAt(0));
+      if(/compression="gzip"/.test(m[1])) raw=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      const u=new Uint32Array(raw.buffer), cc=[], bd=[], bdIdx=[];
+      for(let i=0;i<u.length;i++){const g=u[i]&0x1fffffff; if(g>=101&&g<=150)cc.push(g); if(g>=351&&g<=400){bd.push(g); bdIdx.push(i);}}
+      const team=g=>{const s=g-101; const b=Math.floor(s/10)*10,o=s%10; return b+(o<5?o*2:(o-5)*2+1);};
+      return {cc:cc.map(team).sort((a,b)=>a-b), bd:bd.map(g=>g-351).sort((a,b)=>a-b), bdIdx:bdIdx.sort((a,b)=>a-b), hasTs:/name="starting_builders"/.test(xml)};}"""
+    r = await pg.evaluate(UNITS_JS)
+    check('18a 导出 TMX 含 starting_builders 瓦片集，每个指挥中心配一个同队建造者', r['hasTs'] and r['cc'] == list(range(10)) and r['bd'] == list(range(10)), str(r))
+    # 18a2 写回后再次同步应幂等：建造者位置不变，且 patchTmxUnits 报告 changed=false（不会无谓重压缩 TMX）
+    await pg.evaluate("window.__tmx.S.unitsDirty = true; window.__tmx.syncTmxUnits()"); await pg.wait_for_timeout(400)
+    r_sync1 = await pg.evaluate(UNITS_JS)
+    await pg.evaluate("window.__tmx.S.unitsDirty = true; window.__tmx.syncTmxUnits()"); await pg.wait_for_timeout(400)
+    r_sync2 = await pg.evaluate(UNITS_JS)
+    idem = await pg.evaluate("(async()=>{const T=window.__tmx;const r=await T.patchTmxUnits(T.S.lastTmx,T.currentSpawns());return r.changed})()")
+    check('18a2 写回后再次同步幂等（建造者不变，patchTmxUnits changed=false）', r_sync2['bdIdx'] == r_sync1['bdIdx'] and r_sync2['bd'] == list(range(10)) and idem is False, f"{r_sync1['bdIdx']} -> {r_sync2['bdIdx']} changed={idem}")
+    # 18b 导入解析不把建造者误判为出生点 / 缺口 / 重复
+    pt = await pg.evaluate("(async()=>{const T=window.__tmx;const t=await T.parseTmx(T.S.lastTmx);return [t.positions.length,t.slots.gaps.length,t.slots.dups.length,t.slots.unknown]})()")
+    check('18b 导入解析：建造者不会被误判为出生点', pt == [10, 0, 0, 0], str(pt))
+    # 18c 删除出生点后写回 Units：建造者保留
+    r2 = await pg.evaluate("""(async()=>{const T=window.__tmx; T.removeSpawnIndex(0); await T.syncTmxUnits(); await new Promise(r=>setTimeout(r,400));
+      const xml=new TextDecoder().decode(T.S.lastTmx);
+      const m=xml.match(/<layer[^>]*name="Units"[^>]*>\\s*<data([^>]*)>([\\s\\S]*?)<\\/data>/);
+      let raw=Uint8Array.from(atob(m[2].trim()),c=>c.charCodeAt(0));
+      if(/compression="gzip"/.test(m[1])) raw=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      const u=new Uint32Array(raw.buffer); let cc=0,bd=0; for(const v of u){const g=v&0x1fffffff; if(g>=101&&g<=150)cc++; if(g>=351&&g<=400)bd++;}
+      return [cc,bd,T.currentSpawns().length]})()""")
+    check('18c 删除出生点后写回 Units：建造者随槽位重建（9 个，team 0–8）', r2 == [9, 9, 9], str(r2))
+    # 18d 地形形态模板生成同样带建造者（形态流程由 JS 布点，写回 Units 时补上建造者）
+    await pg.evaluate("window.__tmx.selectShape('island', false)")
+    await gen(pg, w=100, players=4, mirror='vertical', res=8)
+    await pg.evaluate("window.__tmx.syncTmxUnits()"); await pg.wait_for_timeout(400)
+    r3 = await pg.evaluate(UNITS_JS)
+    check('18d 地形形态模板生成的地图同样带起始建造者', r3['hasTs'] and r3['cc'] == [0, 1, 2, 3] and r3['bd'] == [0, 1, 2, 3], str(r3))
+    # 18e 纯形状（无镜像）与 20 人局：建造者与槽位一一对应
+    await pg.evaluate("window.__tmx.selectShape('classic', false)")
+    await gen(pg, w=120, players=20, mirror='vertical', res=12)
+    r4 = await pg.evaluate(UNITS_JS)
+    check('18e 20 人局：20 个指挥中心各配同队建造者（team 0–19）', r4['cc'] == list(range(20)) and r4['bd'] == list(range(20)), str(r4))
+    check('3.32.0 起始建造者测试无页面错误', not pg.errors, str(pg.errors[:3]))
+    await pg.context.close()
+
 async def main():
     srv = serve(); base = f'http://127.0.0.1:{srv.server_address[1]}/index.html?debug'
     async with async_playwright() as p:
@@ -755,6 +804,9 @@ async def main():
         launch_opts = {'args': ['--no-sandbox']}
         if browser_exe: launch_opts['executable_path'] = browser_exe
         b = await p.chromium.launch(**launch_opts)
+        if os.environ.get('ONLY') == '18':
+            await sec18(b, base); await b.close(); srv.shutdown()
+            print('SECTION 18 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
         if os.environ.get('ONLY') == '17':
             await sec17(b, base); await b.close(); srv.shutdown()
             print('SECTION 17 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
@@ -1000,6 +1052,7 @@ async def main():
         await sec15(b, base)
         await sec16(b, base)
         await sec17(b, base)
+        await sec18(b, base)
         await b.close()
     srv.shutdown()
     print('\nALL BROWSER TESTS PASSED' if not FAILED else f'\nBROWSER TESTS FAILED ({len(FAILED)}): {FAILED}')

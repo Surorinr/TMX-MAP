@@ -51,8 +51,9 @@ android {
         // 3.28.0-offline (42) → 3.29.0-offline (43)：第二十三轮全量审查确认 + 跨文件版本标注同步
         // 3.29.0-offline (43) → 3.30.0-offline (44)：自动保存状态独立显示 / 失败备份入口 / 未处理错误提示
         // 3.30.0-offline (44) → 3.31.0-offline (45)：可调海岸线网格编辑器（5–30 / 画笔 / 橡皮 / 悬停预览 / 撤销重做）+ 引擎细分次数按种子网格尺寸计算 + 配方码 v5
-        versionCode = 45
-        versionName = "3.31.0-offline"
+        // 3.31.0-offline (45) → 3.32.0-offline (46)：移植上游起始建造者（starting_builders 瓦片集 + TMX 每个指挥中心旁生成同队建造者）
+        versionCode = 46
+        versionName = "3.32.0-offline"
     }
     signingConfigs {
         create("release") {

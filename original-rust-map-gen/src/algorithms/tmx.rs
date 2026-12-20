@@ -18,7 +18,9 @@ use crate::state::{Matrix, WizardState};
 
 use crate::tiles::TILE_ID_OFFSET;
 
-
+/// 3.32.0：起始建造者瓦片集（starting_builders，firstgid = 351，共 50 格，team 0..49）的起始 GID。
+/// 移植自上游 cf837daa：每个指挥中心旁生成一个同队建造者，玩家开局即有工程单位可用。
+const BUILDER_FIRST_GID: i32 = 351;
 
 pub(crate) fn write_tmx(state: &WizardState, blueprint_xml: &str) -> Result<Vec<u8>, String> {
     let id_matrix = state
@@ -33,10 +35,12 @@ pub(crate) fn write_tmx(state: &WizardState, blueprint_xml: &str) -> Result<Vec<
         .items_matrix
         .clone()
         .unwrap_or_else(|| Matrix::zeros(height_map.rows, height_map.cols));
-    let units_matrix = state
+    let mut units_matrix = state
         .units_matrix
         .clone()
         .unwrap_or_else(|| Matrix::zeros(height_map.rows, height_map.cols));
+
+    add_starting_builders(&mut units_matrix, height_map, &items_matrix);
 
     let h = id_matrix.rows;
     let w = id_matrix.cols;
@@ -68,6 +72,91 @@ pub(crate) fn write_tmx(state: &WizardState, blueprint_xml: &str) -> Result<Vec<
 }
 
 
+
+/// 为每个指挥中心（GID 101..=150）在附近找一块空地放置同队起始建造者（GID 351 + team）。
+/// 位置选择：优先指挥中心朝向地图内侧 5 格处，其次向四周扩展搜索；要求是陆地、Items 为空、Units 为空。
+fn add_starting_builders(units: &mut Matrix, height_map: &Matrix, items: &Matrix) {
+    let mut command_centers = Vec::new();
+    for row in 0..units.rows {
+        for col in 0..units.cols {
+            let gid = units.get(row, col);
+            if (101..=150).contains(&gid) {
+                command_centers.push((row, col, gid));
+            }
+        }
+    }
+
+    for (row, col, command_center_gid) in command_centers {
+        let Some(team) = command_center_team(command_center_gid) else {
+            continue;
+        };
+        let Some((builder_row, builder_col)) =
+            find_builder_position(units, height_map, items, row, col)
+        else {
+            continue;
+        };
+        units.set(builder_row, builder_col, BUILDER_FIRST_GID + team);
+    }
+}
+
+/// 50pCommandCenter 瓦片集的 team 属性并非线性排列（与 placement.rs 的 cc_team_for_gid 一致）：
+/// 每 10 格一组，前 5 格对应偶数 team，后 5 格对应奇数 team。
+fn command_center_team(gid: i32) -> Option<i32> {
+    let slot = gid.checked_sub(101)?;
+    if !(0..50).contains(&slot) {
+        return None;
+    }
+    let block = (slot / 10) * 10;
+    let offset = slot % 10;
+    Some(
+        block
+            + if offset < 5 {
+                offset * 2
+            } else {
+                (offset - 5) * 2 + 1
+            },
+    )
+}
+
+fn find_builder_position(
+    units: &Matrix,
+    height_map: &Matrix,
+    items: &Matrix,
+    center_row: usize,
+    center_col: usize,
+) -> Option<(usize, usize)> {
+    let inward = if center_row <= units.rows / 2 { 1isize } else { -1isize };
+    let mut offsets = Vec::new();
+    for row_offset in -12isize..=12 {
+        for col_offset in -12isize..=12 {
+            if row_offset.abs().max(col_offset.abs()) < 3 {
+                continue;
+            }
+            let distance_from_preferred =
+                (row_offset - inward * 5).abs() * 2 + col_offset.abs();
+            offsets.push((distance_from_preferred, row_offset, col_offset));
+        }
+    }
+    offsets.sort_by_key(|(distance, _, _)| *distance);
+
+    offsets.into_iter().find_map(|(_, row_offset, col_offset)| {
+        let row = center_row.checked_add_signed(row_offset)?;
+        let col = center_col.checked_add_signed(col_offset)?;
+        if row >= units.rows
+            || col >= units.cols
+            || row >= height_map.rows
+            || col >= height_map.cols
+            || row >= items.rows
+            || col >= items.cols
+            || height_map.get(row, col) <= 0
+            || items.get(row, col) != 0
+            || units.get(row, col) != 0
+        {
+            return None;
+        }
+        Some((row, col))
+    })
+}
 
 fn update_layer_data(root: &mut Element, layer_name: &str, data: &str, w: usize, h: usize) {
     for child in &mut root.children {

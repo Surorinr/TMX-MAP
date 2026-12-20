@@ -63,8 +63,17 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.31.0 / 项目格式 3310', app.includes("const APP_VERSION = '3.31.0'") && app.includes('const PROJECT_FORMAT = 3310'));
-  check('3.31.0 Worker / PC 桥接标注已同步', worker.includes('3.31.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.31.0'));
+  check('前端版本为 v3.32.0 / 项目格式 3320', app.includes("const APP_VERSION = '3.32.0'") && app.includes('const PROJECT_FORMAT = 3320'));
+  check('3.32.0 Worker / PC 桥接标注已同步', worker.includes('3.32.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.32.0'));
+  check('3.32.0 起始建造者：5 份蓝图均含 starting_builders 瓦片集（firstgid 351 / 50 格），Rust 输出与 JS 写回均维护同队建造者', await (async () => {
+    const bpOk = await Promise.all([1, 2, 3, 4, 5].map(async i => {
+      const t = await readFile(resolve(ROOT, `blueprints/generator_blueprint${i}.tmx`), 'utf8');
+      return t.includes('<tileset firstgid="351" name="starting_builders"') && t.includes('tilecount="50"') && (t.match(/<property name="unit" value="builder" \/>/g) || []).length === 50;
+    }));
+    const rs = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/algorithms/tmx.rs'), 'utf8');
+    return bpOk.every(Boolean) && rs.includes('const BUILDER_FIRST_GID: i32 = 351') && rs.includes('add_starting_builders(&mut units_matrix, height_map, &items_matrix)') && rs.includes('fn command_center_team(gid: i32)') && rs.includes('fn find_builder_position(')
+      && ['function buildBuilderMap', 'function findBuilderCell', 'const bm = buildBuilderMap(tmxHeadXml(xml))'].every(k => app.includes(k));
+  })());
   check('3.31.0 可调海岸线网格编辑器（5–30 尺寸 / 画笔橡皮 / 悬停预览 / 撤销重做 / 格心采样缩放 / 配方码 v5）',
     ['const GRID_MIN = 5, GRID_MAX = 30', 'function gridFootprint', 'function gridPointerDown', 'function gridResize', 'const sample = i => Math.min(oldSize - 1, Math.floor((i + 0.5) * oldSize / size))', 'function gridUndo', 'function gridRedo', 'function gridClear', 'function syncGridUI', "u8(wide ? RECIPE_VERSION : (RECIPE_SHAPES_V4.includes(String(d.shape)) ? 4 : 3))", 'if (ver >= 5) {'].every(k => app.includes(k))
     && ['id="gridSize"', 'id="gridBrush"', 'id="gridErase"', 'id="gridBrushSize"', 'id="gridUndo"', 'id="gridRedo"', 'id="gridClear"'].every(k => html.includes(k))
@@ -79,7 +88,7 @@ try {
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 45') && gradleConfig.includes('versionName = "3.31.0-offline"') && cargoConfig.includes('version = "3.31.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.31.0"') && tauriConfig.includes('"version": "3.31.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 46') && gradleConfig.includes('versionName = "3.32.0-offline"') && cargoConfig.includes('version = "3.32.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.32.0"') && tauriConfig.includes('"version": "3.32.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';

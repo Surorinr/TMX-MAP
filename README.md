@@ -8,9 +8,20 @@
 
 ---
 
-**版本：3.31.0**（Android：`3.31.0-offline` / versionCode **45**　｜　PC：`3.31.0`）　｜　上一版本：3.30.0（versionCode 44）
+**版本：3.32.0**（Android：`3.32.0-offline` / versionCode **46**　｜　PC：`3.32.0`）　｜　上一版本：3.31.0（versionCode 45）
 
-> **3.31.0 本轮更新摘要：可调海岸线网格编辑器 · 引擎细分次数按种子尺寸计算 · 配方码 v5**
+> **3.32.0 本轮更新摘要：起始建造者（移植上游 cf837daa）· 蓝图更新 · 出生点编辑后建造者自动跟随**
+>
+> - **参考上游新特性**：5 份内置蓝图加入 `starting_builders` 瓦片集（firstgid 351，50 格，`unit="builder"` + `team=0..49`，内嵌贴图与上游一致）；Rust 引擎 `write_tmx` 在导出时为每个指挥中心在附近空地放置同队起始建造者（优先地图内侧 5 格，避开水面、资源池与其他单位）。
+> - **离线版适配完善**：离线版的智能布点 / 大图分步 / 地形形态模板由 JS 侧放置出生点，引擎写 TMX 时 Units 图层还是空的；现在 `patchTmxUnits` 会按与 Rust 相同的落点规则重建建造者，增删 / 移动出生点后建造者自动跟随槽位，重复同步保持幂等（不会无谓重压缩 TMX）。
+> - **兼容性**：导入 / 解析 TMX 时建造者不会被误判为出生点；没有 `starting_builders` 瓦片集的第三方 TMX 自动跳过建造者逻辑；项目载荷结构不变，项目格式标记 `3320`。
+> - **版本**：Android `3.32.0-offline` / versionCode `46`，PC `3.32.0`，前端项目记录版本 `3320`。
+>
+> 完整实现与验证见下方「3.32.0 更新说明」。上一版本保留在「3.31.0 更新说明」。
+
+---
+
+> **3.31.0 更新摘要：可调海岸线网格编辑器 · 引擎细分次数按种子尺寸计算 · 配方码 v5**
 >
 > - **参考上游新特性**：移植上游 `GridEditor`（提交 d8417a71 / 39b4104c）：海岸线种子网格从固定 5×5 升级为 5–30 可调，支持画笔 / 橡皮拖动绘制、悬停落点预览（画笔金色、橡皮红色）、撤销 / 重做 / 清空；尺寸变化按「格心采样」缩放（10→9→10 不漂移），对称模式下镜像方格同步联动。
 > - **引擎修复**：移植上游 f66a61ef：`run_coastline` 的细分次数不再使用固定 `UPSCALES` 表，而是按种子网格边长计算 `upscale_passes`；5×5 种子的细分次数与旧版完全一致，更大的种子网格不再产生低于地图瓦片粒度的冗余细分（例如 30×30 种子在 160×160 地图上只需 3 次细分）。
@@ -43,6 +54,48 @@
 > - **版本**：Android `3.28.0-offline` / versionCode `42`，PC `3.28.0`，前端项目记录版本 `3280`。
 >
 > 完整修复思路、实现方法和测试结果见下方「3.28.0 更新说明」；上一版本说明保留在「3.27.0 更新说明」。
+
+---
+
+## 3.32.0 更新说明
+
+本轮继续对照上游最新提交，移植「起始建造者」能力，并针对离线版的 JS 布点流程做了配套完善。
+
+### 一、上游对照与移植内容
+
+| 上游提交 | 内容 | 本轮处理 |
+|---|---|---|
+| `cf837daa` / `7cb6f532` | 5 份蓝图加入 `starting_builders` 瓦片集（firstgid 351，50 格，`unit=builder` + `team=0..49`，内嵌贴图）；`tmx.rs` 导出时为每个指挥中心放置同队起始建造者（GID 351+team） | 蓝图直接采用上游版本（除该瓦片集外与离线版原有蓝图逐字节一致）；`add_starting_builders` / `command_center_team` / `find_builder_position` 移植到 [tmx.rs](original-rust-map-gen/src/algorithms/tmx.rs) 并重新编译 `wasm-pkg` |
+| 离线版配套 | 离线版的智能布点（`smartPlaceAll`）、大地图分步、地形形态模板由 JS 放置出生点，引擎写 TMX 时 Units 图层为空，建造者会缺失；增删出生点后也需要同步 | 在 `patchTmxUnits` 中新增 `buildBuilderMap` / `findBuilderCell`：按与 Rust 完全相同的落点规则为每个有效槽位重建同队建造者；结果未变化时不标记修改，保持幂等 |
+
+### 二、实现细节
+
+| 文件 | 修改 | 目的 |
+|---|---|---|
+| `original-rust-map-gen/src/algorithms/tmx.rs` | `write_tmx` 在编码 Units 图层前调用 `add_starting_builders`；`command_center_team` 按 50p 瓦片布局反推 team；`find_builder_position` 在距中心 3–12 格内按「朝地图内侧 5 格」优先搜索陆地空格 | 引擎生成的 TMX 中每个指挥中心旁都有同队起始建造者 |
+| `app/src/main/assets/blueprints/generator_blueprint1..5.tmx` | 加入上游 `starting_builders` 瓦片集（内嵌 PNG + 50 个瓦片属性） | 游戏 / 编辑器能识别 GID 351–400 对应的 builder 与 team |
+| `app/src/main/assets/app.js` | 新增 `buildBuilderMap` / `findBuilderCell`，在 `patchTmxUnits` 中重建建造者；`PROJECT_FORMAT = 3320` | JS 布点 / 形态模板 / 出生点编辑后的 TMX 同样带正确建造者 |
+| `app/src/main/assets/wasm-pkg/*` | 重新编译 WASM（含起始建造者） | 引擎行为与源码一致 |
+| `tools/smoke-test.mjs`、`tools/browser-tests/run.py` | 版本锚点升级到 3.32.0 / versionCode 46 / PROJECT_FORMAT 3320；新增第 18 节起始建造者回归（6 项）与蓝图 / 源码锚点检查 | 防止后续版本滚动遗漏关键入口 |
+
+### 三、兼容性与行为边界
+
+- **旧地图 / 第三方 TMX**：没有 `starting_builders` 瓦片集时，JS 写回与导入解析自动跳过建造者逻辑，行为与 3.31.0 一致；有该瓦片集的旧地图会在下一次写回出生点时补齐建造者。
+- **出生点编辑**：删除 / 新增 / 移动出生点后，JS 写回会按新槽位重建建造者（team 与槽位一一对应，team 0–49；超过 50 人的槽位没有对应建造者瓦片，跳过）。经典 `quick_generate` 流程中，引擎先写入初始位置的建造者，JS 最终布点后由 `patchTmxUnits` 对齐到最终出生点位置。
+- **导入识别**：`parseTmx` 只把 `unit=commandCenter` 的瓦片当作出生点，建造者不会被误判；`readSpawnSlots` 的缺号 / 重号检查不受影响。
+- **导出瓦片集顺序**：`starting_builders` 位于 `cliff` 之后（firstgid 351）；出生点超过 50 个时 `extendCcTileset` 追加的 `_ext` 指挥中心瓦片集从 401 开始，不与建造者冲突。
+
+### 四、本轮验证
+
+| 检查 | 本轮执行结果 |
+|---|---|
+| `node --check app/src/main/assets/app.js`、`worker.js`、`desktop-bridge.js`、`tools/smoke-test.mjs`；`python -m py_compile tools/browser-tests/run.py` | **通过** |
+| `node tools/smoke-test.mjs` | **通过**：含 3.32.0 蓝图 / Rust / JS 建造者锚点检查 |
+| `node tools/land-ratio-test.js` / `shape-sweep.js` / `preview-consistency-test.js` / `near-res-tests/run_all.js` | **通过**（全部回归见下方构建前验证记录） |
+| WASM 引擎实测（Node 直接加载 `wasm-pkg`） | **通过**：5 组人数 / 对称 / 贴图主题组合下，每个指挥中心恰好一个同队建造者，位置在陆地、Items 为空、距指挥中心 ≤12 格，TMX 含 `starting_builders` 瓦片集 |
+| Playwright + Chrome 全量浏览器回归 | **通过：164 项检查，0 失败**（含第 17 节网格编辑器 19 项、第 18 节起始建造者 6 项及既有全部回归） |
+| Android 构建（JDK 17 / Gradle 8.10.2 / AGP 8.7.3） | **通过**：`./gradlew :app:assembleRelease :app:assembleDebug --no-daemon` → `BUILD SUCCESSFUL`；`app/build/outputs/apk/release/app-release.apk`（4,413,888 字节，签名校验通过，versionCode 46 / versionName 3.32.0-offline）与 `app/build/outputs/apk/debug/app-debug.apk`（versionCode 46 / 3.32.0-offline） |
+| PC 构建（Rust 1.98.1 / Tauri 2） | **通过**：`cd desktop && cargo build --release` → `desktop/target/release/tmx-mapforge.exe`（4,769,792 字节，文件版本 3.32.0）；`cargo test --release` 通过 |
 
 ---
 
