@@ -1,7 +1,10 @@
 /*
  * 铁锈战争地图生成器 · TMX MapForge Offline
+ * 版本 3.35.0 —— 修复 3.34.0 引擎源码语法错误并重新编译 WASM（3×3 陆地硬约束真正生效）；
+ *              移除随落点随机的平滑保护掩码（恢复配方码地形可复现性）；手动放置补 3×3 陆地校验；
+ *              落点体检只迁移真正压在水/岩浆上的落点，不再误迁墙边 / 分层高地上的合法落点；跨平台版本滚动。
  * 版本 3.34.0 —— 修复出生点 / 矿点建在水面或火山岩浆上：以最终 Ground 图层为成图地形真值，
- *              生成收口处统一做落点体检并就近重安置；引擎侧补 3×3 陆地硬约束与落点保护，跨平台版本滚动。
+ *              生成收口处统一做落点体检并就近重安置；引擎侧补 3×3 陆地硬约束，跨平台版本滚动。
  * 版本 3.30.0 —— 自动保存失败可见化与备份快捷入口；隔离保存状态与草稿恢复入口，避免自动保存覆盖「立即恢复」链接；
  *              增加未处理脚本错误 / 异步拒绝的节流提示，保留控制台诊断；跨平台版本滚动。
  * 上一版 3.28.0：第二十二轮——修复主题切换闪帧 / 快速连点过渡竞态、合并重复画布重绘；保留 3.27.0 的地形与配方兼容性。
@@ -106,8 +109,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.34.0';
-const PROJECT_FORMAT = 3340; // 3.34.0：成图地形真值与落点体检（项目载荷结构不变，旧项目照常读取）
+const APP_VERSION = '3.35.0';
+const PROJECT_FORMAT = 3350; // 3.35.0：WASM 引擎重编译 + 落点体检精确化（项目载荷结构不变，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -1645,7 +1648,7 @@ async function applyEngineResult(action, r, label) {
   const [nr, nc] = dimsOf(s), [or, oc] = prev ? dimsOf(prev) : [0, 0];
   if (fresh) { S.selectedSpawn = -1; }
   setSnapshot(s, { fit: fresh && (nr !== or || nc !== oc || !S.view.fitted), fade: fresh });
-  if (r.tmx_bytes?.length) attachCliffMask(s, r.tmx_bytes);
+  if (r.tmx_bytes?.length) attachCliffMask(s, S.lastTmx);
   if (action === 'set_coastline_from_image') syncImportedDepthUI(s);
   else if (action === 'run_coastline' || action === 'quick_generate') S.importedDepth = false;
   if (S.animate && r.frames?.length) await playFrames(r.frames.map(f => ({ height: f })), label);
@@ -3760,32 +3763,14 @@ async function patchTmxItemsRemove(tmx, removePoints) {
   }
   return { tmx: new TextEncoder().encode(xml.slice(0, tagEnd + 1) + body + xml.slice(dataEnd)), changed: true };
 }
-/** 审计「已经放置」的资源点：只看地形 / 墙线 / 悬崖。
- *  不能直接用 resourceCellValid —— 它检查 items_matrix 半径 2，而资源点自己的 3×3 footprint 就在里面，
- *  会把每一个正常资源点都误判成冲突（进而被全部迁移）。 */
-function resTerrainValid(s, r, c) {
-  const [rows, cols] = dimsOf(s);
-  if (r < 1 || c < 1 || r >= rows - 1 || c >= cols - 1) return false;
-  if (!groundFootprintOk(s, r, c, 1)) return false;
-  const wall = getMatrix('wall_matrix', s);
-  if (wall?.data && wall.shape?.[1] === cols) {
-    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
-      const rr = r + dr, cc = c + dc; if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
-      if (isWallBlocking(s, wall, rows, cols, rr, cc)) return false;
-    }
-  }
-  const cliff = getMatrix('cliff_mask', s);
-  if (cliff?.count && cliff.shape?.[1] === cols) {
-    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
-      const rr = r + dr, cc = c + dc; if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
-      if (cliff.data[rr * cols + cc]) return false;
-    }
-  }
-  return true;
-}
 /**
  * 成图落点体检：把落在水/岩浆上的出生点 / 资源点就近移到合法陆地，实在没有空间时移除。
  * 返回修补后的 TMX 与统计；调用方应把它写回 S.lastTmx。
+ * 3.35.0：审计只看「3×3 footprint 是否全是陆地」——与缺陷定义（落在水面/岩浆）一致。
+ *   旧版额外套用墙线 / 多边形分层 / items 半径等更严格的放置规则（资源点 resTerrainValid、
+ *   出生点 spawnCellValid），而引擎自动布点（尤其地形形态模板的坡道 / 分层高地）按自己的规则
+ *   放点，结果把大量本来合法的落点（山湖 2 出生点 + 12 矿点、迷宫 8 出生点 + 8 矿点）
+ *   误判成「落在水/岩浆上」并迁移、弹出误导提示；迁移目标仍用完整规则校验，保证移过去的位置真正合法。
  */
 async function repairGroundPlacements(s, tmx) {
   const zero = { tmx, movedCc: 0, droppedCc: 0, movedRes: 0, droppedRes: 0 };
@@ -3795,38 +3780,40 @@ async function repairGroundPlacements(s, tmx) {
   const h = terrainMatrix(s);
   if (!h?.data || h.shape?.[1] !== cols || h.data.length !== rows * cols) return zero;
   const pool = poolGidSet(tmx);
-  const items = getMatrix('items_matrix', s);
-  const itemsOk = !!(items?.data && items.shape?.[1] === cols && items.data.length === rows * cols);
   let cur = tmx;
   const stats = { tmx: cur, movedCc: 0, droppedCc: 0, movedRes: 0, droppedRes: 0 };
 
-  /* ① 资源点：先清掉不合法点的 footprint，再在附近找合规位置（或删除），同步 items_matrix 与 Items 图层 */
-  const res = (s.resource_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
-  const badRes = res.filter(p => !resTerrainValid(s, p[0], p[1]));
-  const removedRes = [], addedRes = [];
-  for (const p of badRes) { mutateItemsFootprint(s, p, pool, true, cols); removedRes.push(p); }
-  const keptRes = res.filter(p => !badRes.includes(p));
-  const finalRes = [...keptRes];
-  const resSep = NEAR_RES_SEP;
-  for (const p of badRes) {
-    const target = nearestValidCell(s, p[0], p[1], 8, (r, c) =>
-      groundFootprintOk(s, r, c, 1) && resourceCellValid(s, r, c, { edgeMargin: 1 })
-      && finalRes.every(q => Math.hypot(q[0] - r, q[1] - c) >= resSep)
-      && (s.cc_positions || []).every(q => Math.hypot(q[0] - r, q[1] - c) >= 4));
-    if (target) { finalRes.push(target); addedRes.push(target); mutateItemsFootprint(s, target, pool, false, cols); stats.movedRes++; }
-    else stats.droppedRes++;
-  }
-  if (removedRes.length || addedRes.length) {
-    s.resource_positions = finalRes.map(p => [p[0], p[1]]);
-    if (s.meta) s.meta.num_resource_pulls = finalRes.length;
-    if (removedRes.length) { const r = await patchTmxItemsRemove(cur, removedRes); if (r.changed) cur = r.tmx; }
-    if (addedRes.length && pool) { const r = await patchTmxItems(cur, addedRes); if (r.changed) cur = r.tmx; }
-    stats.tmx = cur;
+  /* ① 资源点：先清掉不合法点的 footprint，再在附近找合规位置（或删除），同步 items_matrix 与 Items 图层。
+   *    TMX 没有 res_pool 瓦片（第三方 / 外部瓦片集）时无法写回 Items 图层，跳过资源修补以免快照与 TMX 不一致。 */
+  if (pool) {
+    const res = (s.resource_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
+    const badRes = res.filter(p => !groundFootprintOk(s, p[0], p[1], 1));
+    const removedRes = [], addedRes = [];
+    for (const p of badRes) { mutateItemsFootprint(s, p, pool, true, cols); removedRes.push(p); }
+    const keptRes = res.filter(p => !badRes.includes(p));
+    const finalRes = [...keptRes];
+    const resSep = NEAR_RES_SEP;
+    for (const p of badRes) {
+      const target = nearestValidCell(s, p[0], p[1], 8, (r, c) =>
+        groundFootprintOk(s, r, c, 1) && resourceCellValid(s, r, c, { edgeMargin: 1 })
+        && finalRes.every(q => Math.hypot(q[0] - r, q[1] - c) >= resSep)
+        // 与引擎 add_resource_pulls 一致：资源池中心距出生点 Chebyshev > 4（否则池边会压进出生点半径 2 的检查圈）
+        && (s.cc_positions || []).every(q => Math.max(Math.abs(q[0] - r), Math.abs(q[1] - c)) > 4));
+      if (target) { finalRes.push(target); addedRes.push(target); mutateItemsFootprint(s, target, pool, false, cols); stats.movedRes++; }
+      else stats.droppedRes++;
+    }
+    if (removedRes.length || addedRes.length) {
+      s.resource_positions = finalRes.map(p => [p[0], p[1]]);
+      if (s.meta) s.meta.num_resource_pulls = finalRes.length;
+      if (removedRes.length) { const r = await patchTmxItemsRemove(cur, removedRes); if (r.changed) cur = r.tmx; }
+      if (addedRes.length) { const r = await patchTmxItems(cur, addedRes); if (r.changed) cur = r.tmx; }
+      stats.tmx = cur;
+    }
   }
 
-  /* ② 出生点：用同一套最终地形判定，就近重安置；与已有出生点保持最小间距 */
+  /* ② 出生点：同样只把 footprint 压到水/岩浆上的点就近重安置；目标格用完整 spawnCellValid 校验，与已有出生点保持最小间距 */
   const cc = (s.cc_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
-  const badCc = cc.filter(p => !(spawnCellValid(s, p[0], p[1]) && groundFootprintOk(s, p[0], p[1], 1)));
+  const badCc = cc.filter(p => !groundFootprintOk(s, p[0], p[1], 1));
   const finalCc = cc.filter(p => !badCc.includes(p));
   const sep = Math.max(3, Math.min(rows, cols) * 0.04);
   for (const p of badCc) {
@@ -8906,5 +8893,5 @@ function applyThemeAnimated(choice, fromEl) {
   }, 240);
 }
 
-if (/[?&]debug\b/.test(location.search)) window.__tmx = { runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, get routeCache() { return routeCache; } };
+if (/[?&]debug\b/.test(location.search)) window.__tmx = { runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, get routeCache() { return routeCache; } };
 boot();

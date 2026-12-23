@@ -2,7 +2,8 @@
 """
 TMX MapForge Offline · 真实浏览器回归测试（3.14.0 新增，3.15.0 扩充第 9 节，3.16.0 扩充第 10 节：动态主题，
 3.17.0 扩充第 11 节：第十五轮审查修复 + 配方码 / 实时体检徽章 / 触屏放大镜 / 专注模式 / 视图截图；3.28.0 扩充第 16 节主题快速连切回归；
-3.31.0 扩充第 17 节可调海岸线网格编辑器；3.32.0 扩充第 18 节起始建造者；3.33.0 扩充第 19 节网格编辑器修复 / 多语言 / 手机布局 / 50+ 人边界）
+3.31.0 扩充第 17 节可调海岸线网格编辑器；3.32.0 扩充第 18 节起始建造者；3.33.0 扩充第 19 节网格编辑器修复 / 多语言 / 手机布局 / 50+ 人边界；
+3.35.0 扩充第 20 节 WASM 引擎重编译 / 落点体检不误迁合法落点 / 同种子地形确定性）
 
 用 Playwright + Chromium 加载 assets 目录里的真实前端，点击真实按钮、跑真实的 WASM 引擎，
 断言 3.14.0 修复的缺陷与新增功能。与 tools/smoke-test.mjs（只检查静态资源）互补。
@@ -870,6 +871,39 @@ async def sec19(b, base):
     check('19h 360px 手机侧栏：网格编辑器控件不溢出', r5['secOver'] <= 1 and r5['bodyOver'] <= 1 and r5['ctlRight'] <= r5['bodyRight'] + 1 and r5['gridW'] > 100, str(r5))
     await ctx.close()
 
+async def sec20(b, base):
+    # —— 20. 3.35.0：WASM 引擎重编译 + 落点体检精确化（不误迁合法落点 / 同种子地形确定性） ——
+    pg = await new_page(b, base); await pg.click('#animToggle')
+    # 20a 形态模板（山湖 / 迷宫 / 火山：含分层高地、坡道、岩浆）固定形态种子连续生成两次：
+    #     不得弹出「落在水面/岩浆上」的误迁提示、8 个出生点齐全、全部出生点 / 资源点 3×3 在最终 Ground 上都是陆地；
+    #     同形态 + 同种子两次生成的成图地形（快照 height_map）逐格一致（3.35.0 移除随落点随机的平滑保护掩码后恢复确定性）
+    res = []
+    for sid in ('mountain_lake', 'labyrinth', 'volcano'):
+        await pg.evaluate(f"window.__tmx.selectShape('{sid}', true)"); await pg.wait_for_timeout(200)
+        await pg.evaluate("document.getElementById('shapeSeed').value='12345'")
+        await pg.evaluate("document.querySelectorAll('#toastBox .toast').forEach(t => t.remove())")
+        await gen(pg, w=120, players=8)
+        r = await pg.evaluate("""(async()=>{const T=window.__tmx,S=T.S;const toasts=[...document.querySelectorAll('#toastBox .toast')].map(t=>t.textContent);
+          const fin=await T.finalTerrainFromTmx(S.lastTmx);const s=S.snapshot;const ok=fin&&T.applyFinalTerrain(s,fin);
+          const bad=(s.cc_positions||[]).filter(p=>!T.groundFootprintOk(s,p[0],p[1],1)).length+(s.resource_positions||[]).filter(p=>!T.groundFootprintOk(s,p[0],p[1],1)).length;
+          return {toast:toasts.filter(t=>/水面|岩浆/.test(t)).length,n:s.cc_positions.length,res:s.resource_positions.length,bad,ok:!!ok,h:JSON.stringify(T.getMatrix('height_map').data)}})()""")
+        await pg.evaluate("document.querySelectorAll('#toastBox .toast').forEach(t => t.remove())")
+        await gen(pg, w=120, players=8)
+        r2 = await pg.evaluate("JSON.stringify(window.__tmx.getMatrix('height_map').data)")
+        res.append((sid, r['toast'], r['n'], r['res'] > 0, r['bad'], r['h'] == r2))
+    check('20a 形态模板（山湖 / 迷宫 / 火山）固定种子生成：无误迁提示、8 出生点齐全、落点全在陆地、同种子地形逐格一致',
+          all(t == 0 and n == 8 and has_res and bad == 0 and same for _, t, n, has_res, bad, same in res), str(res))
+    # 20b 经典生成：快照 height_map 与导出 TMX 的 Ground 图层逐格一致（成图地形真值），所有落点 3×3 均为陆地
+    await pg.evaluate("window.__tmx.selectShape('classic'); document.getElementById('shapeSeed').value=''")
+    await gen(pg, w=140, players=6, mirror='vertical', res=14)
+    r = await pg.evaluate("""(async()=>{const T=window.__tmx,S=T.S;const fin=await T.finalTerrainFromTmx(S.lastTmx);const hm=T.getMatrix('height_map');
+      let diff=0;if(fin&&hm&&hm.data)for(let i=0;i<hm.data.length;i++)if((hm.data[i]>0)!==(fin.height[i]>0))diff++;
+      const s=S.snapshot;const bad=(s.cc_positions||[]).filter(p=>!T.groundFootprintOk(s,p[0],p[1],1)).length+(s.resource_positions||[]).filter(p=>!T.groundFootprintOk(s,p[0],p[1],1)).length;
+      return {diff,bad,n:s.cc_positions.length}})()""")
+    check('20b 经典生成：快照地形与导出 TMX Ground 逐格一致，所有出生点 / 资源点 3×3 均为陆地', r['diff'] == 0 and r['bad'] == 0 and r['n'] == 6, str(r))
+    check('3.35.0 测试过程无页面错误', not pg.errors, str(pg.errors[:3]))
+    await pg.context.close()
+
 async def main():
     srv = serve(); base = f'http://127.0.0.1:{srv.server_address[1]}/index.html?debug'
     async with async_playwright() as p:
@@ -878,6 +912,9 @@ async def main():
         launch_opts = {'args': ['--no-sandbox']}
         if browser_exe: launch_opts['executable_path'] = browser_exe
         b = await p.chromium.launch(**launch_opts)
+        if os.environ.get('ONLY') == '20':
+            await sec20(b, base); await b.close(); srv.shutdown()
+            print('SECTION 20 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
         if os.environ.get('ONLY') == '19':
             await sec19(b, base); await b.close(); srv.shutdown()
             print('SECTION 19 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
@@ -1131,6 +1168,7 @@ async def main():
         await sec17(b, base)
         await sec18(b, base)
         await sec19(b, base)
+        await sec20(b, base)
         await b.close()
     srv.shutdown()
     print('\nALL BROWSER TESTS PASSED' if not FAILED else f'\nBROWSER TESTS FAILED ({len(FAILED)}): {FAILED}')

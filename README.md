@@ -8,13 +8,26 @@
 
 ---
 
-**版本：3.34.0**（Android：`3.34.0-offline` / versionCode **48**　｜　PC：`3.34.0`）　｜　上一版本：3.33.0（versionCode 47）
+**版本：3.35.0**（Android：`3.35.0-offline` / versionCode **49**　｜　PC：`3.35.0`）　｜　上一版本：3.34.0（versionCode 48）
 
-> **3.34.0 本轮更新摘要：修复出生点 / 矿点建在水面或火山岩浆上 · 成图地形真值与落点体检**
+> **3.35.0 本轮更新摘要：修复 3.34.0 引擎语法错误并重编译 WASM · 恢复配方码地形确定性 · 落点体检不再误迁合法落点**
+>
+> - **引擎修复（关键）**：3.34.0 快照的 Rust 改动有 3 处语法错误（`let rr = ..., cc = ...;`），引擎根本无法编译，`wasm-pkg` 仍是 3.33.0 的旧二进制——3.34.0 的 3×3 陆地硬约束实际没有进入 WASM。本轮修复语法错误、抽取公共判定 `footprint_all_land`，并重新编译 `wasm-pkg`（3×3 约束真正生效：经典地图的自动布点不再出现落在水/岩浆上的落点）。
+> - **恢复地形确定性**：移除 3.34.0 随落点随机的平滑保护掩码（保留「平滑后高度场写回状态」）。3.34.0 的保护掩码依赖随机出生点 / 资源点，导致同一配方码两次生成的地形不一致（第 11k 项回归失败）；移除后同种子地形逐格一致，残余的极少数落点边角被削平由落点体检兜底。
+> - **手动放置同规则**：`run_place_cc_manual` / `run_place_resource_manual` 补 3×3 陆地校验，与自动布点、落点体检一致。
+> - **落点体检精确化**：审计只看「3×3 footprint 是否全为陆地」，不再把墙边 / 多边形分层高地上的合法落点误判成「落在水/岩浆」并迁移（3.34.0 在山湖 / 迷宫形态下会误迁 2～8 个出生点与 8～12 个矿点并弹出误导提示）；迁移目标仍用完整合法性校验，资源池与出生点间距改为与引擎一致的 Chebyshev > 4；无 `res_pool` 瓦片的第三方 TMX 跳过资源迁移，避免快照与 TMX 不一致。
+> - **回归**：`placement-ground-test.js` 新增「无误迁移」断言与合成注入迁移用例；浏览器回归新增第 20 节（形态模板无误迁提示 / 同种子地形逐格一致 / 快照与 TMX Ground 一致）。全量浏览器回归 176 项通过。
+> - **版本**：Android `3.35.0-offline` / versionCode `49`，PC `3.35.0`，前端项目记录版本 `3350`；项目 / 配方码格式不变。
+>
+> 完整实现与验证见下方「3.35.0 更新说明」。上一版本保留在「3.34.0 更新说明」。
+
+---
+
+> **3.34.0 更新摘要：修复出生点 / 矿点建在水面或火山岩浆上 · 成图地形真值与落点体检**
 >
 > - **缺陷修复**：以最终 TMX 的 Ground 图层为「成图地形真值」，生成收口处统一体检；落在水/岩浆（火山模板的水即岩浆贴图）上的出生点与矿点就近移到合法陆地，实在无位置则移除，画面、Units / Items 图层与导出文件同步。
 > - **判定统一**：布点、补矿、起始建造者、手动放置、公平度与地图体检全部读同一份最终地形，消除「界面是陆地、成品是水」的割裂。
-> - **引擎侧补强**：`add_command_centers` 增加 3×3 陆地硬约束（旧版完全不检查高度）、资源池整块 3×3 判定、平滑阶段保护已放置落点、成图高度场写回状态。
+> - **引擎侧补强**：`add_command_centers` 增加 3×3 陆地硬约束（旧版完全不检查高度）、资源池整块 3×3 判定、成图高度场写回状态（平滑保护掩码已在 3.35.0 移除，见上）。
 > - **回归**：新增 `tools/placement-ground-test.js`，用真实 WASM 引擎跑 9 组经典 / 形态（含火山）组合；多次实测修复前不合格落点 32～41 个（引擎随机种子），修复后均为 0 个，Ground 图层逐格不变、Units 槽位一致。
 > - **补充调整**：「每个出生点」近家资源补足个数由 2/3/4 三档改为 **2～20 连续可调**（数字输入框），偏好、UI 事件、配方码编解码与范围校验同步放宽；算法本身不变，配方码长度 / 结构 / 旧码兼容均不变。详见「3.34.0 更新说明 · 五」。
 > - **版本**：Android `3.34.0-offline` / versionCode `48`，PC `3.34.0`，前端项目记录版本 `3340`；项目 / 配方码格式不变。
@@ -84,6 +97,56 @@
 
 ---
 
+## 3.35.0 更新说明
+
+本轮针对 3.34.0 快照做全量审查：修复引擎源码语法错误并重新编译 WASM，恢复被破坏的配方码地形确定性，修正落点体检误迁合法落点的问题，并补齐手动放置的 3×3 陆地校验；项目文件、TMX 数据结构与配方码格式均不变。
+
+### 一、发现并修复的问题
+
+1. **3.34.0 引擎源码无法编译，WASM 仍是旧版**：`placement.rs`（2 处）与 `pipeline.rs`（1 处）写成了 `let rr = r as isize + dr, cc = c as isize + dc;`，不是合法 Rust；3.34.0 快照没有重编译 WASM，`app/src/main/assets/wasm-pkg/*` 仍是 3.33.0 的二进制。结果是 3.34.0 的 `add_command_centers` / `add_resource_pulls` 3×3 陆地硬约束**完全没有生效**，只靠 JS 落点体检事后补救。现在修正语法并抽取公共函数 `footprint_all_land`，重新编译 WASM（`rust_map_gen_bg.wasm` 569,516 → 573,420 字节）；实测 9 组回归里引擎直接布点的不合格落点从旧 WASM 的 31 个（多次实测 32～41）降到 0～1 个（仅极少数 footprint 边角被对角平滑削平），15 套形态模板 45 组抽样为 0 个，残余个例由落点体检就近迁移兜底。
+2. **配方码地形确定性被破坏**：3.34.0 在 `run_finalize` 中把「已放置出生点 / 资源点的 3×3 footprint」加入平滑保护掩码。出生点（`placeSpawns` 随机挑候选）与资源点（引擎随机）每次生成位置不同 → 保护掩码不同 → 平滑后的成图地形不同。浏览器回归第 11k 项「配方码套用并生成地形完全一致」因此失败（两次生成 `height_map` 哈希不同）。3.35.0 移除落点保护掩码，平滑只依赖地形与手绘墙体（确定性），保留「平滑后高度场写回状态」；残余的极少数 footprint 边角被对角平滑削平的情况由 JS 落点体检就近迁移兜底。
+3. **落点体检误迁合法落点**：3.34.0 的体检对已放置资源点调用 `resTerrainValid`（额外检查墙线 / 多边形分层边界半径 2）、对出生点调用 `spawnCellValid`（额外检查 items 半径 2 / 分层墙线），而引擎自动布点按自己的规则（资源距墙 1 格、出生点距墙 1 格、多边形模式用边界矩阵）放点。在火山 / 山湖 / 迷宫等带分层高地与坡道的形态模板上，3.34.0 会把大量本来合法（3×3 全是陆地）的落点判为「落在水/岩浆上」并迁移（山湖：2 出生点 + 12 矿点；迷宫：8 出生点 + 8 矿点；火山：2 矿点），还会弹出误导提示。现在体检只审计「3×3 footprint 是否全是陆地」；迁移目标仍用完整合法性规则校验。
+4. **资源迁移后可能让邻近出生点变非法**：3.34.0 迁移资源点时只要求与出生点欧氏距离 ≥ 4，斜向 `(3,3)` 距离 4.24 也满足，但资源池 3×3 会压进出生点半径 2 的 items 检查圈，导致原本合法的出生点被迫二次迁移。现在改为与引擎 `has_positive_in_radius(units, r, c, 4)` 一致的 Chebyshev 距离 > 4。
+5. **无 `res_pool` 瓦片时快照与 TMX 不一致**：第三方 TMX 找不到 `res_pool` 瓦片时 `patchTmxItems` 无法写入，但 3.34.0 仍会修改快照的 `resource_positions` 并计入迁移数。现在 `poolGidSet` 为空时跳过资源修补（保持快照与 TMX 一致）。
+6. **手动放置未检查 3×3 陆地**：`run_place_cc_manual` / `run_place_resource_manual` 只检查中心格 `height_map > 0`，与自动布点的 3×3 规则不一致。现在两处都调用 `footprint_all_land`，直接调用引擎接口也无法把落点放到水/岩浆上。
+7. **悬崖掩码读取的 TMX 版本**：`applyEngineResult` 里 `attachCliffMask(s, r.tmx_bytes)` 改为读取修补后的 `S.lastTmx`，保证悬崖掩码与当前导出基底一致。
+
+### 二、实现细节
+
+| 文件 | 修改 | 目的 |
+|---|---|---|
+| `original-rust-map-gen/src/algorithms/placement.rs` | 修正 2 处 `let a = ..., b = ...;` 语法错误；新增 `footprint_all_land`；`add_resource_pulls` / `add_command_centers` 复用 | 引擎可编译，3×3 陆地硬约束真正进入 WASM |
+| `original-rust-map-gen/src/pipeline.rs` | 修正 1 处语法错误；移除落点平滑保护掩码（保留 `state.height_map` 写回）；`run_place_cc_manual` / `run_place_resource_manual` 增加 `footprint_all_land` 校验 | 恢复地形确定性 + 手动放置同规则 |
+| `app/src/main/assets/wasm-pkg/*` | 重新编译生成（wasm-bindgen 0.2.114） | 3.34.0 + 3.35.0 引擎改动生效 |
+| `app/src/main/assets/app.js` | `repairGroundPlacements` 改为只按 `groundFootprintOk` 判定不合格落点、资源与出生点 Chebyshev 间距 > 4、无 `res_pool` 跳过资源修补；移除不再使用的 `resTerrainValid`；`attachCliffMask` 改用 `S.lastTmx`；版本号 / 注释滚动；调试接口导出体检函数 | 修复误迁、不一致与测试可观测性 |
+| `tools/placement-ground-test.js` | 新增「修复前无不合格落点时不得迁移任何落点」断言；新增合成注入用例（把出生点 / 资源点挪到水域，验证迁移后落点全在陆地、Ground 不变、Units / Items 一致）；抽取列表同步 | 把本轮修复固化为回归 |
+| `tools/browser-tests/run.py` | 新增第 20 节（3 项）：形态模板固定种子生成无误迁提示 / 8 出生点齐全 / 落点全陆地 / 同种子地形逐格一致；经典生成快照与 TMX Ground 逐格一致 | 端到端覆盖本轮修复 |
+| `tools/smoke-test.mjs` | 版本锚点升级到 3.35.0 / versionCode 49 / PROJECT_FORMAT 3350；更新 3.34.0 引擎锚点；新增 3.35.0 锚点 | 防止版本滚动遗漏 |
+| 版本相关 | `app.js` / `app/build.gradle.kts` / `desktop/Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `worker.js` / `desktop-bridge.js` | 跨端版本一致 |
+| `tools/near-res-tests/extracted.js` | 由 `extract.js` 重新生成 | 与 app.js 保持同步 |
+
+### 三、兼容性与行为边界
+
+- **旧数据**：项目文件、偏好、参数方案、配方码格式均不变（`PROJECT_FORMAT = 3350` 仅版本标记），3.34.0 及更早的项目 / 配方码照常读取。
+- **引擎与体检分工**：引擎自动布点与手动放置都保证 3×3 陆地；平滑不再因落点而改变地形；若平滑仍削平了某个 footprint 边角（实测约每几十张经典图 1 个出生点边角，形态模板 45 组抽样 0 个），`applyEngineResult` 的落点体检会就近迁移并提示。
+- **第三方 TMX**：Ground 瓦片无法识别（>40% 未知）或缺少 `res_pool` 瓦片时跳过对应修补，行为与旧版一致。
+- **配方码可复现性**：同一配方码两次生成的地形（`height_map`）逐格一致；出生点 / 资源点仍保留随机挑选多样性。
+
+### 四、本轮验证与构建
+
+| 检查 | 本轮执行结果 |
+|---|---|
+| `node --check`（app.js / worker.js / desktop-bridge.js / i18n.js / shape-worker.js / terrain-shapes.js / smoke-test.mjs / placement-ground-test.js）、`python -m py_compile tools/browser-tests/run.py` | **通过** |
+| `node tools/smoke-test.mjs` | **通过**：含 3.35.0 版本 / WASM 重编译 / 确定性平滑 / 手动放置 3×3 / 体检精确化锚点 |
+| `node tools/placement-ground-test.js` | **通过**：9 组真实 WASM 场景修复后不合格落点 0、无误迁移；合成注入出生点 / 资源点均迁移成功且 Ground 不变、Units / Items 一致 |
+| `node tools/land-ratio-test.js` / `shape-sweep.js` / `preview-consistency-test.js` / `near-res-tests/run_all.js` | **通过**：225 组比例 + 270 组镜像（failures=0）/ 1080 组形态（bad=0）/ 14 组预览一致性 / TMX · 资源点 · 对称 · 确定性 · 配方码每点个数往返全部通过 |
+| Playwright 全量浏览器回归（第 1～20 节） | **通过**：176 项检查全部通过（含修复的 11k 配方码地形一致性与新增第 20 节） |
+| WASM 重编译（`cargo build --target wasm32-unknown-unknown --release` + `wasm-bindgen --target web`） | **通过** |
+| Android `assembleRelease` + `assembleDebug`（JDK 17） | **通过**：`app-release.apk`（已签名）/ `app-debug.apk` |
+| PC `cargo build --release` + `cargo tauri build` | **通过**：`tmx-mapforge.exe` / NSIS 安装包 / MSI 安装包 |
+
+---
+
 ## 3.34.0 更新说明
 
 本轮修复「出生点 / 矿点几率会建造在水面或火山岩浆上，位置不合理且没办法使用」，并把落点判定统一到最终成图地形；项目文件、TMX 数据结构与配方码格式均不变。
@@ -112,7 +175,7 @@
 ### 三、兼容性与行为边界
 
 - **旧数据**：项目文件、偏好、参数方案、配方码格式均不变（`PROJECT_FORMAT = 3340` 仅版本标记），3.33.0 及更早的项目 / 配方码照常读取；导入的第三方 TMX 若 Ground 瓦片无法识别（>40% 未知）则跳过覆盖与体检，行为与旧版一致。
-- **WASM 未重编译**：本轮环境没有 Rust / wasm-bindgen 工具链，`app/src/main/assets/wasm-pkg/*` 保持 3.33.0 的二进制；Rust 源码改动在下次重编译时生效。**当前 APK / PC 构建无需重编译也已被 JS 侧修复层完整覆盖**——所有产出 TMX 的操作都经过 `applyEngineResult`。
+- **WASM 未重编译**：本轮环境没有 Rust / wasm-bindgen 工具链，`app/src/main/assets/wasm-pkg/*` 保持 3.33.0 的二进制；Rust 源码改动在下次重编译时生效。**当前 APK / PC 构建无需重编译也已被 JS 侧修复层完整覆盖**——所有产出 TMX 的操作都经过 `applyEngineResult`。（3.35.0 已修复引擎源码语法错误并重新编译 WASM，见「3.35.0 更新说明」。）
 - **用户可见变化**：生成结束后可能提示「已把落在水面/岩浆上的 N 个出生点 / 矿点自动移到陆地」；极少数极端受限地形下合法区域不足时，会移除个别落点并如实计入提示。
 
 ### 四、本轮验证

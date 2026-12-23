@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /*
  * 3.34.0：出生点 / 矿点不得落在水面或岩浆上 —— WASM 引擎 + app.js 落点体检的端到端回归。
+ * 3.35.0：补充两条断言 —— ① 修复前没有不合格落点时，体检不得迁移任何落点（防止把墙边 / 分层高地上的合法点误判）；
+ *          ② 合成注入：把出生点 / 资源点强行挪到水域格，体检必须把它们迁回陆地并同步 Units / Items 图层。
  *
  * 做法与 near-res-tests/extract.js 一致：按顶层语句切片，把 app.js 里真正会被打进 APK / exe 的
  * 「TMX 解析 / 修补 / 合法性判定 / 落点体检」函数原样拼成 Node 模块（不重新实现一遍），
@@ -32,7 +34,7 @@ const needed = ['keyOf', 'dist2', 'clamp', 'intOf', 'base64ToBytes', 'bytesToBas
   'resourcePoolGids', 'patchTmxItems', 'patchTmxItemsRemove', 'patchTmxUnits', 'buildBuilderMap', 'findBuilderCell',
   'extendCcTileset', 'verifySpawnMapping', 'CC_UNIT_RE', 'finalTerrainFromTmx', 'applyFinalTerrain', 'groundFootprintOk',
   'nearestValidCell', 'syncUnitsMatrix', 'poolGidSet', 'mutateItemsFootprint', 'repairGroundPlacements',
-  'spawnCellValid', 'resourceCellValid', 'isWallBlocking', 'resTerrainValid', 'TILE_HEIGHT', 'NEAR_RES_DEFAULTS', 'NEAR_RES_SEP', 'NEAR_RES_SPAWN_SEP'];
+  'spawnCellValid', 'resourceCellValid', 'isWallBlocking', 'TILE_HEIGHT', 'NEAR_RES_DEFAULTS', 'NEAR_RES_SEP', 'NEAR_RES_SPAWN_SEP'];
 const missing = needed.filter(n => !(n in chunks));
 if (missing.length) { console.error('placement-ground-test: app.js 缺少函数', missing); process.exit(1); }
 const picked = new Set(needed);
@@ -50,8 +52,9 @@ function dimsOf(s = S.snapshot) {
   return [Number(s?.meta?.height) || 0, Number(s?.meta?.width) || 0];
 }
 `;
-const exportsList = ['finalTerrainFromTmx', 'applyFinalTerrain', 'repairGroundPlacements', 'groundFootprintOk',
-  'spawnCellValid', 'resourceCellValid', 'dimsOf', 'terrainMatrix', 'getMatrix', 'readLayerByName', 'TILE_HEIGHT', 'patchTmxUnits', 'syncUnitsMatrix', 'buildCcMap', 'readSpawnSlots', 'tmxHeadXml'];
+const exportsList = ['finalTerrainFromTmx', 'applyFinalTerrain', 'repairGroundPlacements', 'groundFootprintOk', 'nearestValidCell',
+  'spawnCellValid', 'resourceCellValid', 'dimsOf', 'terrainMatrix', 'getMatrix', 'readLayerByName', 'TILE_HEIGHT', 'patchTmxUnits', 'syncUnitsMatrix', 'buildCcMap', 'readSpawnSlots', 'tmxHeadXml',
+  'resourcePoolGids', 'patchTmxItems', 'patchTmxItemsRemove', 'NEAR_RES_SEP'];
 const mod = { exports: {} };
 new Function('module', 'exports', prelude + '\n' + body + `\nmodule.exports = { ${exportsList.join(', ')} };`)(mod, mod.exports);
 const M = mod.exports;
@@ -158,13 +161,88 @@ function layerNamesMatch(a, b, name, rows, cols) {
       const back = units ? M.readSpawnSlots(units, after.cols, ccMap) : { list: [] };
       const ccOk = !!units && back.list.length === snap.cc_positions.length
         && snap.cc_positions.every((p, i) => { const x = back.list.find(y => y.team === i); return x && x.p[0] === p[0] && x.p[1] === p[1]; });
-      const ok = after.cc.length === 0 && after.res.length === 0 && groundSame && ccOk;
+      // 3.35.0：修复前没有不合格落点时，体检不得迁移 / 移除任何落点（避免把合法落点误判成落在水/岩浆）
+      const touched = rep.movedCc + rep.droppedCc + rep.movedRes + rep.droppedRes;
+      const noFalseMove = (before.cc.length + before.res.length > 0) || touched === 0;
+      const ok = after.cc.length === 0 && after.res.length === 0 && groundSame && ccOk && noFalseMove;
       if (!ok) failures++;
       console.log(`${ok ? '  ✓' : '  ✗'} ${c.label}: 修复前 出生点${before.cc.length}/矿点${before.res.length} 落在水/岩浆 → 修复后 出生点${after.cc.length}/矿点${after.res.length}` +
         ` | 迁移 cc${rep.movedCc} res${rep.movedRes} 移除 cc${rep.droppedCc} res${rep.droppedRes}` +
-        ` | Ground不变=${groundSame} Units一致=${ccOk}`);
+        ` | Ground不变=${groundSame} Units一致=${ccOk} 无误迁移=${noFalseMove}`);
     } catch (e) { failures++; console.log(`  ✗ ${c.label}: 异常 ${e.message}`); }
   }
+
+  /* ---------- 4. 3.35.0 合成注入：真正落在水域的落点必须被体检迁回陆地 ---------- */
+  try {
+    const r = call('quick_generate', { blueprintXml: bp, width: 140, height: 140, numPlayers: 6, numResources: 16, heightLevels: 7, oceanLevels: 3, mirroring: 'vertical', tileset: 1 });
+    const snap = r.snapshot, tmx0 = Uint8Array.from(r.tmx_bytes);
+    const fin = await M.finalTerrainFromTmx(tmx0);
+    if (!fin || !M.applyFinalTerrain(snap, fin)) throw new Error('无法还原成图地形');
+    const { rows, cols, h } = groundHeight(tmx0);
+    const pool = M.resourcePoolGids(Buffer.from(tmx0).toString('utf8'));
+    if (!pool) throw new Error('TMX 缺少 res_pool 瓦片');
+    const isWater = (r2, c2) => { for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (h[(r2 + dr) * cols + c2 + dc] <= 0) return true; return false; };
+    const sep = Math.max(3, Math.min(rows, cols) * 0.04);
+    const ccOkTarget = (r2, c2) => M.spawnCellValid(snap, r2, c2) && M.groundFootprintOk(snap, r2, c2, 1) && snap.cc_positions.every(q => Math.hypot(q[0] - r2, q[1] - c2) >= sep);
+    let wc = null;
+    for (let r2 = 4; r2 < rows - 4 && !wc; r2++) for (let c2 = 4; c2 < cols - 4 && !wc; c2++) {
+      if (isWater(r2, c2) && M.nearestValidCell(snap, r2, c2, 14, ccOkTarget)) wc = [r2, c2];
+    }
+    if (!wc) throw new Error('找不到可用于合成测试的水域格');
+    // 把 1 号出生点挪到水域格（快照 + TMX 同步）
+    snap.cc_positions[0] = [wc[0], wc[1]];
+    const pu = await M.patchTmxUnits(tmx0, snap.cc_positions, snap);
+    let tmx1 = pu.tmx;
+    // 再注入 1 个落在水域的资源点（快照位置 / items_matrix / Items 图层同步）
+    const resOkTarget = (r2, c2) => M.groundFootprintOk(snap, r2, c2, 1) && M.resourceCellValid(snap, r2, c2, { edgeMargin: 1 })
+      && snap.resource_positions.every(q => Math.hypot(q[0] - r2, q[1] - c2) >= M.NEAR_RES_SEP)
+      && snap.cc_positions.every(q => Math.max(Math.abs(q[0] - r2), Math.abs(q[1] - c2)) > 4);
+    let wr = null;
+    for (let r2 = 4; r2 < rows - 4 && !wr; r2++) for (let c2 = 4; c2 < cols - 4 && !wr; c2++) {
+      if (!isWater(r2, c2)) continue;
+      const save = snap.resource_positions;
+      snap.resource_positions = save.concat([[r2, c2]]);
+      const t = M.nearestValidCell(snap, r2, c2, 8, resOkTarget);
+      snap.resource_positions = save;
+      if (t) wr = [r2, c2];
+    }
+    if (wr) {
+      snap.resource_positions = snap.resource_positions.concat([wr]);
+      const im = snap.matrices.items_matrix;
+      if (im?.data) for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) im.data[(wr[0] + dr) * cols + wr[1] + dc] = pool[dr + 1][dc + 1];
+      const pi = await M.patchTmxItems(tmx1, [wr]); if (pi.changed) tmx1 = pi.tmx;
+    }
+    const beforeSyn = badPlacements(tmx1, snap);
+    const resBefore = snap.resource_positions.length;
+    const rep = await M.repairGroundPlacements(snap, tmx1);
+    const afterSyn = badPlacements(rep.tmx, snap);
+    const groundSame = layerNamesMatch(tmx1, rep.tmx, 'Ground', rows, cols);
+    const xml = Buffer.from(rep.tmx).toString('utf8');
+    const units = layer('Units', xml, rows, cols);
+    const ccMap = M.buildCcMap(M.tmxHeadXml(xml));
+    const back = units ? M.readSpawnSlots(units, cols, ccMap) : { list: [] };
+    const ccMatch = back.list.length === snap.cc_positions.length && snap.cc_positions.every((p, i) => { const x = back.list.find(y => y.team === i); return x && x.p[0] === p[0] && x.p[1] === p[1]; });
+    let poolOk = true;
+    if (wr) {
+      const movedRes = rep.movedRes === 1 && snap.resource_positions.length === resBefore && (snap.resource_positions[resBefore - 1][0] !== wr[0] || snap.resource_positions[resBefore - 1][1] !== wr[1]);
+      if (movedRes) {
+        const items = layer('Items', xml, rows, cols), q = snap.resource_positions[resBefore - 1], poolGids = new Set(pool.flat());
+        let full = true, stale = false;
+        for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (items[(q[0] + dr) * cols + q[1] + dc] !== pool[dr + 1][dc + 1]) full = false;
+        for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (poolGids.has(items[(wr[0] + dr) * cols + wr[1] + dc] & 0x1fffffff)) stale = true;
+        poolOk = full && !stale;
+      } else poolOk = false;
+    }
+    const synOk = rep.movedCc === 1 && rep.droppedCc === 0 && (wr ? rep.movedRes === 1 && rep.droppedRes === 0 : true)
+      && beforeSyn.cc.length === 1 && beforeSyn.res.length === (wr ? 1 : 0)
+      && afterSyn.cc.length === 0 && afterSyn.res.length === 0 && groundSame && ccMatch && poolOk;
+    if (!synOk) failures++;
+    console.log(`${synOk ? '  ✓' : '  ✗'} 合成注入：出生点移到水域 ${wc} → 迁移 cc${rep.movedCc}（新位置 ${JSON.stringify(snap.cc_positions[snap.cc_positions.length - 1])}）` +
+      `${wr ? ` | 资源点移到水域 ${wr} → 迁移 res${rep.movedRes}` : ' | 未找到可注入资源点水域格'}` +
+      ` | 修复前不合格 ${beforeSyn.cc.length + beforeSyn.res.length} → 修复后 ${afterSyn.cc.length + afterSyn.res.length}` +
+      ` | Ground不变=${groundSame} Units一致=${ccMatch} Items一致=${poolOk}`);
+  } catch (e) { failures++; console.log(`  ✗ 合成注入异常: ${e.message}`); }
+
   console.log(`\n合计：修复前不合格落点 ${totalBefore}，修复后 ${totalAfter}，失败 ${failures} 项`);
   if (failures || totalAfter) process.exit(1);
   console.log('placement-ground-test: PASSED');

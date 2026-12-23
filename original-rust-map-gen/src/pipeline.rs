@@ -7,9 +7,9 @@ use crate::algorithms::coastline::{mirror, randomize, scale_matrix, subdivide};
 use crate::algorithms::decoration::add_decoration_tiles;
 use crate::algorithms::perlin::generate_perlin_map;
 use crate::algorithms::placement::{
-    add_command_centers, add_resource_pulls, clear_pool, expand_brush, get_mirrored_positions,
-    has_non_zero_in_radius, has_positive_in_radius, place_resource_pull, rebuild_cc_matrix,
-    cc_team_for_gid, MAX_COMMAND_CENTERS,
+    add_command_centers, add_resource_pulls, clear_pool, expand_brush, footprint_all_land,
+    get_mirrored_positions, has_non_zero_in_radius, has_positive_in_radius, place_resource_pull,
+    rebuild_cc_matrix, cc_team_for_gid, MAX_COMMAND_CENTERS,
 };
 use crate::algorithms::smoothing::{smooth_terrain_tiles, smooth_wall_tiles};
 use crate::algorithms::terrain::{
@@ -571,6 +571,10 @@ pub fn run_place_cc_manual(
     if height_map.get(row, col) <= 0 {
         return Vec::new();
     }
+    // 3.35.0：手动放置与自动布点同规则——指挥中心整块 3×3 必须是陆地，不能压到水/岩浆。
+    if !footprint_all_land(&height_map, row, col) {
+        return Vec::new();
+    }
 
     // Block only the wall lines themselves (3x3 footprint); hill interiors and
     // gaps are walkable high ground and remain placeable.
@@ -751,6 +755,10 @@ pub fn run_place_resource_manual(
     if height_map.get(row, col) <= 0 {
         return Vec::new();
     }
+    // 3.35.0：手动放置资源池同样要求整块 3×3 陆地，与自动补矿 / 落点体检一致。
+    if !footprint_all_land(&height_map, row, col) {
+        return Vec::new();
+    }
 
     // Block only the wall lines themselves (3x3 footprint); hill interiors and
     // gaps are walkable high ground and remain placeable.
@@ -890,21 +898,13 @@ pub fn run_finalize(
         .as_ref()
         .filter(|wm| wm.data.iter().any(|v| *v != 0))
         .map(|wm| wall_protection_mask(wm, 3));
-    // 3.34.0：已放置的指挥中心 / 资源池的 3x3 footprint 也加入保护掩码。
-    // smooth_terrain_tiles 会把孤立的 level=1 陆地削成 level=0（水/岩浆），
-    // 旧版因此出现「布点时是陆地、成图后变成水」的落点；保护后平滑不再改写它们。
-    let mut placement_protected = protection_mask.unwrap_or_else(|| vec![false; h * w]);
-    for (r, c) in state.cc_positions.iter().copied().chain(state.resource_positions.iter().copied()) {
-        for dr in -1isize..=1 {
-            for dc in -1isize..=1 {
-                let rr = r as isize + dr, cc = c as isize + dc;
-                if rr >= 0 && cc >= 0 && (rr as usize) < h && (cc as usize) < w {
-                    placement_protected[rr as usize * w + cc as usize] = true;
-                }
-            }
-        }
-    }
-    let protected = Some(placement_protected.as_slice());
+    // 3.35.0：不把已放置落点加入平滑保护掩码。3.34.0 曾尝试用「落点 footprint 保护」防止
+    // smooth_terrain_tiles 的对角孤立规则削平 footprint 边角，但出生点 / 资源点位置含随机性，
+    // 保护掩码随落点变化 → 同一配方码两次生成的成图地形不一致（破坏配方码可复现性）。
+    // 现在保持平滑只依赖地形与手绘墙体（确定性），落点边缘被削平的极少数情况由：
+    //   ① 引擎自动布点的 3×3 陆地硬约束（placement.rs footprint_all_land）从源头减少；
+    //   ② app.js 的成图落点体检（以最终 Ground 图层为真值）就近重安置兜底。
+    let protected = protection_mask.as_deref();
 
     for (level, tile_set) in TERRAIN_LEVELS.iter().rev() {
         smooth_terrain_tiles(&mut height_map, &mut id_matrix, *level, tile_set, protected);
