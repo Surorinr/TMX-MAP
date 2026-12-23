@@ -1,5 +1,7 @@
 /*
  * 铁锈战争地图生成器 · TMX MapForge Offline
+ * 版本 3.34.0 —— 修复出生点 / 矿点建在水面或火山岩浆上：以最终 Ground 图层为成图地形真值，
+ *              生成收口处统一做落点体检并就近重安置；引擎侧补 3×3 陆地硬约束与落点保护，跨平台版本滚动。
  * 版本 3.30.0 —— 自动保存失败可见化与备份快捷入口；隔离保存状态与草稿恢复入口，避免自动保存覆盖「立即恢复」链接；
  *              增加未处理脚本错误 / 异步拒绝的节流提示，保留控制台诊断；跨平台版本滚动。
  * 上一版 3.28.0：第二十二轮——修复主题切换闪帧 / 快速连点过渡竞态、合并重复画布重绘；保留 3.27.0 的地形与配方兼容性。
@@ -104,8 +106,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.33.0';
-const PROJECT_FORMAT = 3330; // 3.33.0：网格编辑器修复 / 可访问性与多语言完善（项目载荷结构不变，旧项目照常读取）
+const APP_VERSION = '3.34.0';
+const PROJECT_FORMAT = 3340; // 3.34.0：成图地形真值与落点体检（项目载荷结构不变，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -1608,6 +1610,26 @@ async function applyEngineResult(action, r, label) {
   else if (S.lastTmx && r.snapshot && !NON_MUTATING.has(action)) S.tmxDirty = true;
   if (!r.snapshot) return;
   const s = r.snapshot;
+  /* 3.34.0：所有产出 TMX 的操作（quick_generate / run_finalize / 导出前重新生成 / 择优生成）统一做一次
+   * 「成图地形真值同步 + 落点体检」。必须在 applySpawnPolicy 之前：之后的智能布点、近家资源补齐、
+   * 手动放置、公平度与地图体检全部读同一份最终地形，不再出现界面是陆地、TMX 是水/岩浆的割裂。 */
+  if (r.tmx_bytes?.length) {
+    try {
+      const fin = await finalTerrainFromTmx(S.lastTmx);
+      if (fin && applyFinalTerrain(s, fin)) {
+        const rep = await repairGroundPlacements(s, S.lastTmx);
+        if (rep.tmx !== S.lastTmx) S.lastTmx = rep.tmx;
+        if (rep.movedCc || rep.droppedCc) S.spawnAuthority = (s.cc_positions || []).map(p => [...p]);
+        const fixed = rep.movedCc + rep.droppedCc + rep.movedRes + rep.droppedRes;
+        if (fixed) {
+          const parts = [];
+          if (rep.movedCc || rep.droppedCc) parts.push(`出生点 ${rep.movedCc + rep.droppedCc} 个${rep.droppedCc ? `（移除 ${rep.droppedCc}）` : ''}`);
+          if (rep.movedRes || rep.droppedRes) parts.push(`矿点 ${rep.movedRes + rep.droppedRes} 个${rep.droppedRes ? `（移除 ${rep.droppedRes}）` : ''}`);
+          toast(`已把落在水面/岩浆上的 ${parts.join('、')} 自动移到陆地`, 'info', 5200);
+        }
+      }
+    } catch (e) { console.warn('成图落点体检失败', e); }
+  }
   // 3.14.0 修复：引擎返回的快照里不含 JS 侧补的近家资源点（旧快照被整体替换后它们已从画布消失），
   // 旧版却保留着过期的键，之后在这些坐标上删除引擎资源点会被误路由到 JS 删除路径。先记下“此前补过”，再清空。
   const hadNearRes = S.nearResKeys.size > 0;
@@ -3516,7 +3538,7 @@ function findBuilderCell(units, rows, cols, height, items, centerRow, centerCol)
   }
   return -1;
 }
-async function patchTmxUnits(tmx, positions) {
+async function patchTmxUnits(tmx, positions, snap = S.snapshot) {
   let xml = new TextDecoder().decode(tmx);
   let extended = 0;
   if (positions.length > ENGINE_MAX_CC || positions.length > ccMapFor(tmx).capacity) { const ex = extendCcTileset(xml, positions.length); xml = ex.xml; extended = ex.added; } // 3.19.0
@@ -3541,7 +3563,7 @@ async function patchTmxUnits(tmx, positions) {
       const g = units[i] & 0x1fffffff;
       if (g && bm.gidTeam.has(g)) units[i] = 0;
     }
-    const hm = getMatrix('height_map'), im = getMatrix('items_matrix');
+    const hm = getMatrix('height_map', snap), im = getMatrix('items_matrix', snap);
     const maxTeam = Math.min(positions.length, cap, bm.maxTeam + 1);
     for (let t = 0; t < maxTeam; t++) {
       const gid = bm.teamGid.get(t); if (!gid) continue;
@@ -3604,6 +3626,227 @@ async function patchTmxItems(tmx, addPoints) {
   }
   return { tmx: new TextEncoder().encode(xml.slice(0, tagEnd + 1) + body + xml.slice(dataEnd)), changed: true };
 }
+/* ------------------------------------------------------------------ 3.34.0：成图地形真值 + 落点体检
+ * 问题：引擎在 run_finalize 里做瓦片平滑（smooth_terrain_tiles）时，局部 level=1 的陆地会被削成水；
+ *   而 add_command_centers / add_resource_pulls 用的是平滑前的 height_map，add_command_centers 甚至完全
+ *   不检查高度。于是界面判定「陆地」的落点，在导出的 TMX 里可能是水；火山等模板的水瓦片就是岩浆贴图，
+ *   表现为「出生点 / 矿点建在水面或岩浆上，不能用」。
+ * 修复：以最终 TMX 的 Ground 图层为真值还原高度场（>0 可建造，<=0 水/岩浆），覆盖引擎快照的 height_map，
+ *   让 spawnCellValid / resourceCellValid / 智能布点 / 近家资源 / 起始建造者全部按成图判定；
+ *   再把已经落在水/岩浆上的出生点与资源点就近移到合法陆地（或移除），并同步 Units / Items 图层。
+ * 这一层在 WASM 之外生效，因此无需重新编译引擎即可覆盖 Android / PC 现有构建。
+ */
+async function finalTerrainFromTmx(tmx) {
+  if (!tmx?.length) return null;
+  let xml;
+  try { xml = new TextDecoder().decode(tmx); } catch { return null; }
+  const mapTag = xml.match(/<map\b[^>]*>/); if (!mapTag) return null;
+  const ma = xmlAttrs(mapTag[0]);
+  const rows = Number(ma.height || 0), cols = Number(ma.width || 0);
+  if (!rows || !cols) return null;
+  let L;
+  try { L = await readLayerByName(xml, 'Ground'); } catch { return null; }
+  if (!L || L.cells.length !== rows * cols) return null;
+  const tilesets = [...xml.matchAll(/<tileset\b[^>]*>/g)].map(m => xmlAttrs(m[0]));
+  const terrainTs = tilesets.find(t => /autolight/i.test(t.name || ''));
+  const base = terrainTs ? Number(terrainTs.firstgid) : 201;
+  const height = new Int32Array(rows * cols);
+  let unknown = 0;
+  for (let i = 0; i < height.length; i++) {
+    const lv = TILE_HEIGHT.get((L.cells[i] & 0x1fffffff) - base);
+    if (lv === undefined) { unknown++; height[i] = i > 0 ? height[i - 1] : 1; }
+    else height[i] = lv;
+  }
+  // 非本工具 / 非标准瓦片集：与 parseTmx 一致，退化为近似显示，不做覆盖也不做修复
+  if (unknown > height.length * 0.4) return null;
+  return { height, rows, cols };
+}
+/** 把成图高度场写回快照：之后所有合法性判定都以最终 TMX 为准 */
+function applyFinalTerrain(s, fin) {
+  if (!s || !fin) return false;
+  const [rows, cols] = dimsOf(s);
+  if (rows !== fin.rows || cols !== fin.cols) return false;
+  s.matrices = s.matrices || {};
+  s.matrices.height_map = { shape: [rows, cols], data: fin.height };
+  return true;
+}
+/** 半径 rad 的 footprint 是否全是可建造陆地（水/岩浆一律不可） */
+function groundFootprintOk(s, r, c, rad = 1) {
+  const h = terrainMatrix(s), [rows, cols] = dimsOf(s);
+  if (!h?.data || h.shape?.[1] !== cols) return true; // 没有地形数据时沿用原有判定
+  for (let dr = -rad; dr <= rad; dr++) for (let dc = -rad; dc <= rad; dc++) {
+    const rr = r + dr, cc = c + dc;
+    if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) return false;
+    if (h.data[rr * cols + cc] <= 0) return false;
+  }
+  return true;
+}
+/** 在 (r,c) 附近按距离升序找一个满足 fn 的格子；maxR 控制搜索范围，避免大图上无谓扫描 */
+function nearestValidCell(s, r, c, maxR, fn, skip = new Set()) {
+  const [rows, cols] = dimsOf(s);
+  const cand = [];
+  for (let dr = -maxR; dr <= maxR; dr++) for (let dc = -maxR; dc <= maxR; dc++) {
+    if (!dr && !dc) continue;
+    const rr = r + dr, cc = c + dc;
+    if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
+    if (skip.has(rr * cols + cc)) continue;
+    cand.push([dr * dr + dc * dc, rr, cc]);
+  }
+  cand.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  for (const [, rr, cc] of cand) if (fn(rr, cc)) return [rr, cc];
+  return null;
+}
+/** 同步 units_matrix 里的指挥中心 / 建造者 GID（enginePositionsBySlot 与写回流程都读它） */
+function syncUnitsMatrix(s, positions) {
+  const u = getMatrix('units_matrix', s), [rows, cols] = dimsOf(s);
+  if (!u?.data || u.shape?.[1] !== cols || u.data.length !== rows * cols) return;
+  for (let i = 0; i < u.data.length; i++) {
+    const g = u.data[i] & 0x1fffffff;
+    if ((g >= CC_GID_BASE && g < CC_GID_BASE + MAX_SPAWN_POINTS) || (g >= 351 && g < 401)) u.data[i] = 0;
+  }
+  positions.forEach((p, i) => {
+    const r = Math.round(p[0]), c = Math.round(p[1]);
+    if (r >= 0 && c >= 0 && r < rows && c < cols) u.data[r * cols + c] = CC_GID_BASE + i;
+  });
+}
+/** 只清/写资源池 3×3 的 GID，不碰悬崖、墙体等其他 Items 内容 */
+function poolGidSet(tmx) {
+  try {
+    const block = resourcePoolGids(new TextDecoder().decode(tmx));
+    return block ? { block, gids: new Set(block.flat()) } : null;
+  } catch { return null; }
+}
+function mutateItemsFootprint(s, p, block, clear, cols) {
+  const items = getMatrix('items_matrix', s);
+  if (!items?.data || items.shape?.[1] !== cols || !block) return;
+  const [r, c] = p;
+  for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+    const rr = r + dr, cc = c + dc;
+    if (rr < 0 || cc < 0 || rr >= items.shape[0] || cc >= cols) continue;
+    const k = rr * cols + cc;
+    if (clear) { if (block.gids.has(items.data[k] & 0x1fffffff)) items.data[k] = 0; }
+    else items.data[k] = block.block[dr + 1][dc + 1];
+  }
+}
+/** 3.34.0：从 Items 图层删除若干资源点的 3×3 footprint（与 patchTmxItems 同构） */
+async function patchTmxItemsRemove(tmx, removePoints) {
+  if (!removePoints?.length) return { tmx, changed: false };
+  const xml = new TextDecoder().decode(tmx);
+  const L = await readLayerByName(xml, 'Items');
+  if (!L) return { tmx, changed: false, missing: true };
+  const block = resourcePoolGids(xml);
+  if (!block) return { tmx, changed: false, noPool: true };
+  const gids = new Set(block.flat());
+  const { cells, rows, cols, da, tagEnd, dataEnd } = L;
+  let changed = false;
+  for (const [r, c] of removePoints) {
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      const rr = r + dr, cc = c + dc; if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
+      const idx = rr * cols + cc;
+      if (gids.has(cells[idx] & 0x1fffffff)) { cells[idx] = 0; changed = true; }
+    }
+  }
+  if (!changed) return { tmx, changed: false };
+  const bytes = new Uint8Array(cells.buffer, cells.byteOffset, cells.byteLength);
+  let body;
+  if (da.encoding === 'csv') {
+    const lines = []; for (let r = 0; r < rows; r++) lines.push(Array.from(cells.subarray(r * cols, (r + 1) * cols)).join(','));
+    body = '\n' + lines.join(',\n') + '\n';
+  } else {
+    let packed = bytes;
+    if (da.compression === 'gzip') packed = await gzip(bytes);
+    else if (da.compression === 'zlib') packed = await streamTransform(bytes, 'deflate', true);
+    body = bytesToBase64(packed);
+  }
+  return { tmx: new TextEncoder().encode(xml.slice(0, tagEnd + 1) + body + xml.slice(dataEnd)), changed: true };
+}
+/** 审计「已经放置」的资源点：只看地形 / 墙线 / 悬崖。
+ *  不能直接用 resourceCellValid —— 它检查 items_matrix 半径 2，而资源点自己的 3×3 footprint 就在里面，
+ *  会把每一个正常资源点都误判成冲突（进而被全部迁移）。 */
+function resTerrainValid(s, r, c) {
+  const [rows, cols] = dimsOf(s);
+  if (r < 1 || c < 1 || r >= rows - 1 || c >= cols - 1) return false;
+  if (!groundFootprintOk(s, r, c, 1)) return false;
+  const wall = getMatrix('wall_matrix', s);
+  if (wall?.data && wall.shape?.[1] === cols) {
+    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+      const rr = r + dr, cc = c + dc; if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
+      if (isWallBlocking(s, wall, rows, cols, rr, cc)) return false;
+    }
+  }
+  const cliff = getMatrix('cliff_mask', s);
+  if (cliff?.count && cliff.shape?.[1] === cols) {
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      const rr = r + dr, cc = c + dc; if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
+      if (cliff.data[rr * cols + cc]) return false;
+    }
+  }
+  return true;
+}
+/**
+ * 成图落点体检：把落在水/岩浆上的出生点 / 资源点就近移到合法陆地，实在没有空间时移除。
+ * 返回修补后的 TMX 与统计；调用方应把它写回 S.lastTmx。
+ */
+async function repairGroundPlacements(s, tmx) {
+  const zero = { tmx, movedCc: 0, droppedCc: 0, movedRes: 0, droppedRes: 0 };
+  if (!s || !tmx?.length) return zero;
+  const [rows, cols] = dimsOf(s);
+  if (!rows || !cols) return zero;
+  const h = terrainMatrix(s);
+  if (!h?.data || h.shape?.[1] !== cols || h.data.length !== rows * cols) return zero;
+  const pool = poolGidSet(tmx);
+  const items = getMatrix('items_matrix', s);
+  const itemsOk = !!(items?.data && items.shape?.[1] === cols && items.data.length === rows * cols);
+  let cur = tmx;
+  const stats = { tmx: cur, movedCc: 0, droppedCc: 0, movedRes: 0, droppedRes: 0 };
+
+  /* ① 资源点：先清掉不合法点的 footprint，再在附近找合规位置（或删除），同步 items_matrix 与 Items 图层 */
+  const res = (s.resource_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
+  const badRes = res.filter(p => !resTerrainValid(s, p[0], p[1]));
+  const removedRes = [], addedRes = [];
+  for (const p of badRes) { mutateItemsFootprint(s, p, pool, true, cols); removedRes.push(p); }
+  const keptRes = res.filter(p => !badRes.includes(p));
+  const finalRes = [...keptRes];
+  const resSep = NEAR_RES_SEP;
+  for (const p of badRes) {
+    const target = nearestValidCell(s, p[0], p[1], 8, (r, c) =>
+      groundFootprintOk(s, r, c, 1) && resourceCellValid(s, r, c, { edgeMargin: 1 })
+      && finalRes.every(q => Math.hypot(q[0] - r, q[1] - c) >= resSep)
+      && (s.cc_positions || []).every(q => Math.hypot(q[0] - r, q[1] - c) >= 4));
+    if (target) { finalRes.push(target); addedRes.push(target); mutateItemsFootprint(s, target, pool, false, cols); stats.movedRes++; }
+    else stats.droppedRes++;
+  }
+  if (removedRes.length || addedRes.length) {
+    s.resource_positions = finalRes.map(p => [p[0], p[1]]);
+    if (s.meta) s.meta.num_resource_pulls = finalRes.length;
+    if (removedRes.length) { const r = await patchTmxItemsRemove(cur, removedRes); if (r.changed) cur = r.tmx; }
+    if (addedRes.length && pool) { const r = await patchTmxItems(cur, addedRes); if (r.changed) cur = r.tmx; }
+    stats.tmx = cur;
+  }
+
+  /* ② 出生点：用同一套最终地形判定，就近重安置；与已有出生点保持最小间距 */
+  const cc = (s.cc_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
+  const badCc = cc.filter(p => !(spawnCellValid(s, p[0], p[1]) && groundFootprintOk(s, p[0], p[1], 1)));
+  const finalCc = cc.filter(p => !badCc.includes(p));
+  const sep = Math.max(3, Math.min(rows, cols) * 0.04);
+  for (const p of badCc) {
+    const target = nearestValidCell(s, p[0], p[1], 14, (r, c) =>
+      spawnCellValid(s, r, c) && groundFootprintOk(s, r, c, 1)
+      && finalCc.every(q => Math.hypot(q[0] - r, q[1] - c) >= sep));
+    if (target) { finalCc.push(target); stats.movedCc++; }
+    else stats.droppedCc++;
+  }
+  if (badCc.length) {
+    s.cc_positions = finalCc.map(p => [p[0], p[1]]);
+    if (s.meta) s.meta.num_command_centers = finalCc.length;
+    syncUnitsMatrix(s, finalCc);
+    const r = await patchTmxUnits(cur, finalCc, s);
+    if (r.changed) cur = r.tmx;
+    stats.tmx = cur;
+  }
+  return stats;
+}
+
 /** 3.3.0：读回 TMX，逐个核对「出生点 i 的坐标」与「team = i 的指挥中心坐标」，保证导出结果与界面编号完全一致 */
 async function verifySpawnMapping(tmx, positions) {
   const xml = new TextDecoder().decode(tmx);
@@ -3701,6 +3944,7 @@ async function syncTmxUnitsNow() {
  *     满足“撤销后重做要能复现”的要求，同时在等距候选格里仍有变化，不会每次都贴着同一个角落。
  */
 const NEAR_RES_DEFAULTS = { enabled: true, perSpawn: 2, min: 10, max: 20 };
+const NEAR_RES_PER_SPAWN_MIN = 2, NEAR_RES_PER_SPAWN_MAX = 20; // 每个出生点补足个数由 2/3/4 三档放宽为 2～20 连续可调（与 index.html 的 min/max 一致）
 const NEAR_RES_SEP = 4;          // 新增资源点中心之间的最小间距（3×3 footprint 留一点缝隙，避免贴在一起）
 const NEAR_RES_SPAWN_SEP = 6;    // 距「非自己」的出生点至少留这么远
 S.nearRes = { ...NEAR_RES_DEFAULTS };
@@ -6342,7 +6586,7 @@ function loadPrefs() {
   else if (s.orient === true) S.orientLegacy = true; // 3.9.0 及更早：只知道「锁了」，不知道锁的是哪个方向
   if (PNG_STYLES[s.png]) set('mapPngStyle', s.png);
   if (s.nearRes && typeof s.nearRes === 'object') {
-    S.nearRes = { enabled: s.nearRes.enabled !== false, perSpawn: clamp(Number(s.nearRes.perSpawn) || 2, 2, 4), min: clamp(Number(s.nearRes.min) || 10, 4, 120), max: clamp(Number(s.nearRes.max) || 20, 4, 160) };
+    S.nearRes = { enabled: s.nearRes.enabled !== false, perSpawn: clamp(Number(s.nearRes.perSpawn) || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX), min: clamp(Number(s.nearRes.min) || 10, 4, 120), max: clamp(Number(s.nearRes.max) || 20, 4, 160) };
     if (S.nearRes.max < S.nearRes.min) S.nearRes.max = S.nearRes.min;
   }
   renderGrid(isValidGrid(s.grid) ? s.grid : undefined, { resetHistory: true });
@@ -7139,7 +7383,7 @@ function encodeRecipe(d = recipeData()) {
   u8(idx(RECIPE_SHAPES, d.shape, 0)); u8(clamp(Math.round(Number(d.land) || 50), 10, 90)); u8(idx(RECIPE_ROUGH, d.rough, 1)); u32(d.seed || 0);
   u8(idx(RECIPE_PRESETS, d.preset, 255)); u8((idx(RECIPE_SYM, d.sym, 1) << 4) | idx(RECIPE_SLOT, d.slot, 0));
   const n = d.near || NEAR_RES_DEFAULTS;
-  u8((n.enabled !== false ? 1 : 0) | (clamp(n.perSpawn | 0 || 2, 2, 4) << 1)); u8(clamp(n.min | 0 || 10, 4, 160)); u8(clamp(n.max | 0 || 20, 4, 160));
+  u8((n.enabled !== false ? 1 : 0) | (clamp(n.perSpawn | 0 || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX) << 1)); u8(clamp(n.min | 0 || 10, 4, 160)); u8(clamp(n.max | 0 || 20, 4, 160));
   u16(crc32(b.subarray(0, o)));
   if (o !== len) throw new Error('配方码字段长度不一致'); // 防止以后增删字段时忘记同步长度计算
   return 'TMX1-' + toB64Url(b);
@@ -7181,7 +7425,7 @@ function decodeRecipe(text) {
   const nf = u8(); d.near = { enabled: !!(nf & 1), perSpawn: nf >> 1, min: u8(), max: u8() };
   const ok = d.w >= 40 && d.h >= 40 && d.w <= MAX_MAP_DIMENSION && d.h <= MAX_MAP_DIMENSION && d.ts >= 1 && d.ts <= 5 && d.mirror && d.hl >= 1 && d.hl <= 32 && d.ol <= 32
     && d.pl <= MAX_SPAWN_POINTS && d.rs <= MAX_RESOURCES && d.shape && d.land >= 10 && d.land <= 90 && d.rough && d.sym && d.slot
-    && d.near.perSpawn >= 2 && d.near.perSpawn <= 4 && d.near.min >= 4 && d.near.max >= d.near.min;
+    && d.near.perSpawn >= NEAR_RES_PER_SPAWN_MIN && d.near.perSpawn <= NEAR_RES_PER_SPAWN_MAX && d.near.min >= 4 && d.near.max >= d.near.min;
   if (!ok) return { error: '配方码中的参数超出范围（可能来自不兼容的版本）' };
   // 版本 1 = 3.24.0 之前生成（全部形态）；版本 2 = 3.24.x 生成（3.25.0 重做的六个模板）：参数照常套用，但地形轮廓算法已更新
   d.legacyShape = d.shape !== 'classic' && (b[0] < 2 || (b[0] < 3 && RECIPE_SHAPES_V3.includes(d.shape)));
@@ -7202,7 +7446,7 @@ function applyRecipe(d) {
   if (d.preset) { setPresetValue(d.preset); onTeamModeChange({ quiet: true }); }
   set('symmetryStrength', d.sym); set('slotOrder', d.slot);
   renderGrid(d.grid, { resetHistory: true });
-  S.nearRes = { enabled: d.near.enabled, perSpawn: d.near.perSpawn, min: d.near.min, max: Math.max(d.near.min, d.near.max) };
+  S.nearRes = { enabled: d.near.enabled, perSpawn: clamp(Number(d.near.perSpawn) || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX), min: d.near.min, max: Math.max(d.near.min, d.near.max) };
   $('nearResToggle').classList.toggle('on', S.nearRes.enabled); $('nearResToggle').setAttribute('aria-checked', String(S.nearRes.enabled));
   $('nearResFields').classList.toggle('dim', !S.nearRes.enabled);
   $('nearResCount').value = String(S.nearRes.perSpawn); $('nearResMin').value = String(S.nearRes.min); $('nearResMax').value = String(S.nearRes.max);
@@ -8137,7 +8381,7 @@ function bindControls() {
     toast(S.nearRes.enabled ? '已开启：生成地图时自动补齐近家资源点' : '已关闭：生成地图不再自动补齐近家资源点（可用「补齐近家资源」手动触发）');
     queuePrefs();
   };
-  $('nearResCount').onchange = () => { S.nearRes.perSpawn = clamp(Number($('nearResCount').value) || 2, 2, 4); queuePrefs(); };
+  $('nearResCount').onchange = () => { S.nearRes.perSpawn = clamp(Math.round(Number($('nearResCount').value)) || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX); $('nearResCount').value = String(S.nearRes.perSpawn); queuePrefs(); };
   const syncNearResRange = () => {
     let mn = clamp(Math.round(Number($('nearResMin').value)) || 10, 4, 120), mx = clamp(Math.round(Number($('nearResMax').value)) || 20, 4, 160);
     if (mx < mn) mx = mn;

@@ -63,8 +63,33 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.33.0 / 项目格式 3330', app.includes("const APP_VERSION = '3.33.0'") && app.includes('const PROJECT_FORMAT = 3330'));
-  check('3.33.0 Worker / PC 桥接标注已同步', worker.includes('3.33.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.33.0'));
+  check('前端版本为 v3.34.0 / 项目格式 3340', app.includes("const APP_VERSION = '3.34.0'") && app.includes('const PROJECT_FORMAT = 3340'));
+  check('3.34.0 Worker / PC 桥接标注已同步', worker.includes('3.34.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.34.0'));
+  check('3.34.0 成图地形真值与落点体检（水面 / 岩浆上的出生点与矿点修复）', await (async () => {
+    const rs1 = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/algorithms/placement.rs'), 'utf8');
+    const rs2 = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/pipeline.rs'), 'utf8');
+    return ['async function finalTerrainFromTmx', 'function applyFinalTerrain', 'function groundFootprintOk',
+      'function resTerrainValid', 'async function patchTmxItemsRemove', 'async function repairGroundPlacements',
+      'const fin = await finalTerrainFromTmx(S.lastTmx)', 'await repairGroundPlacements(s, S.lastTmx)',
+      'async function patchTmxUnits(tmx, positions, snap = S.snapshot)'].every(k => app.includes(k))
+      && rs1.includes('height_map.get(rr as usize, cc as usize) <= 0')
+      && rs1.includes('height_map: &Matrix,')
+      && rs2.includes('placement_protected')
+      && rs2.includes('state.height_map = Some(height_map.clone())')
+      && existsSync(resolve(PROJECT_ROOT, 'tools/placement-ground-test.js'));
+  })());
+  check('近家资源每出生点个数 2～20 连续可调（HTML 上限 / 偏好 / 配方码 / UI 事件一致）', await (async () => {
+    return html.includes('<input id="nearResCount" type="number" value="2" min="2" max="20" inputmode="numeric">')
+      && !html.includes('<select id="nearResCount">')
+      && ['const NEAR_RES_PER_SPAWN_MIN = 2, NEAR_RES_PER_SPAWN_MAX = 20;',
+        'clamp(Number(s.nearRes.perSpawn) || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX)',
+        'clamp(n.perSpawn | 0 || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX)',
+        'd.near.perSpawn <= NEAR_RES_PER_SPAWN_MAX',
+        "S.nearRes.perSpawn = clamp(Math.round(Number($('nearResCount').value)) || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX)",
+        "perSpawn: clamp(Number(d.near.perSpawn) || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX)"].every(k => app.includes(k))
+      && existsSync(resolve(PROJECT_ROOT, 'tools/near-res-tests/test_recipe_per_spawn.js'))
+      && (await readFile(resolve(PROJECT_ROOT, 'tools/near-res-tests/run_all.js'), 'utf8')).includes("'test_recipe_per_spawn.js'");
+  })());
   check('3.33.0 网格编辑器修复与完善（间隙落笔 / 预览增量更新 / 拖出清残留 / 形态模式 inert / 方格无障碍多语言）', await (async () => {
     const i18nSrc = await readFile(resolve(ROOT, 'i18n.js'), 'utf8');
     return ['function gridUpdatePreview()', 'S.gridPreviewCls', 'const next = new Set();', 'gridBody.inert = on', '按网格几何反推最近的格子', "if (e.pointerType !== 'touch') gridSetHover(gridCellFromPoint(e.clientX, e.clientY));"].every(k => app.includes(k))
@@ -98,7 +123,7 @@ try {
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 47') && gradleConfig.includes('versionName = "3.33.0-offline"') && cargoConfig.includes('version = "3.33.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.33.0"') && tauriConfig.includes('"version": "3.33.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 48') && gradleConfig.includes('versionName = "3.34.0-offline"') && cargoConfig.includes('version = "3.34.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.34.0"') && tauriConfig.includes('"version": "3.34.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';

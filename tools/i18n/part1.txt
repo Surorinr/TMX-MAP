@@ -56,9 +56,6 @@ XY 双轴对称|X + Y axes|Axes X + Y|X- und Y-Achse|XY 両軸|XY 양축|Оси 
 近家资源点|Home resources|Ressources proches|Basisnahe Ressourcen|拠点付近の資源|기지 근처 자원|Ресурсы у базы|Recursos cercanos
 每个出生点周边 10–20 格内自动补足|Auto-filled within 10–20 tiles of each spawn|Ajoutées à 10–20 cases de chaque départ|Im Umkreis von 10–20 Feldern ergänzt|各出撃地点の 10–20 マス以内に自動補充|각 시작 지점 10–20칸 내 자동 보충|В радиусе 10–20 клеток от старта|A 10–20 casillas de cada inicio
 每个出生点|Per spawn|Par départ|Pro Startpunkt|各出撃地点|시작 지점마다|На старт|Por inicio
-2 个|2|2|2|2 個|2개|2|2
-3 个|3|3|3|3 個|3개|3|3
-4 个|4|4|4|4 個|4개|4|4
 距离范围（格，直线距离）|Distance range (tiles, straight line)|Distance (cases, à vol d’oiseau)|Abstand (Felder, Luftlinie)|距離（マス・直線）|거리 범위 (칸, 직선)|Дистанция (клетки, по прямой)|Distancia (casillas, en línea recta)
 至|to|à|bis|〜|~|до|a
 尺寸预设|Size presets|Tailles prédéfinies|Größenvorlagen|サイズプリセット|크기 프리셋|Пресеты размера|Tamaños predefinidos

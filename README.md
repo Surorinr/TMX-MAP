@@ -8,7 +8,20 @@
 
 ---
 
-**版本：3.33.0**（Android：`3.33.0-offline` / versionCode **47**　｜　PC：`3.33.0`）　｜　上一版本：3.32.0（versionCode 46）
+**版本：3.34.0**（Android：`3.34.0-offline` / versionCode **48**　｜　PC：`3.34.0`）　｜　上一版本：3.33.0（versionCode 47）
+
+> **3.34.0 本轮更新摘要：修复出生点 / 矿点建在水面或火山岩浆上 · 成图地形真值与落点体检**
+>
+> - **缺陷修复**：以最终 TMX 的 Ground 图层为「成图地形真值」，生成收口处统一体检；落在水/岩浆（火山模板的水即岩浆贴图）上的出生点与矿点就近移到合法陆地，实在无位置则移除，画面、Units / Items 图层与导出文件同步。
+> - **判定统一**：布点、补矿、起始建造者、手动放置、公平度与地图体检全部读同一份最终地形，消除「界面是陆地、成品是水」的割裂。
+> - **引擎侧补强**：`add_command_centers` 增加 3×3 陆地硬约束（旧版完全不检查高度）、资源池整块 3×3 判定、平滑阶段保护已放置落点、成图高度场写回状态。
+> - **回归**：新增 `tools/placement-ground-test.js`，用真实 WASM 引擎跑 9 组经典 / 形态（含火山）组合；多次实测修复前不合格落点 32～41 个（引擎随机种子），修复后均为 0 个，Ground 图层逐格不变、Units 槽位一致。
+> - **补充调整**：「每个出生点」近家资源补足个数由 2/3/4 三档改为 **2～20 连续可调**（数字输入框），偏好、UI 事件、配方码编解码与范围校验同步放宽；算法本身不变，配方码长度 / 结构 / 旧码兼容均不变。详见「3.34.0 更新说明 · 五」。
+> - **版本**：Android `3.34.0-offline` / versionCode `48`，PC `3.34.0`，前端项目记录版本 `3340`；项目 / 配方码格式不变。
+>
+> 完整实现与验证见下方「3.34.0 更新说明」。上一版本保留在「3.33.0 更新说明」。
+
+---
 
 > **3.33.0 本轮更新摘要：网格编辑器修复 · 可访问性与多语言完善 · 50+ 人边界验证**
 >
@@ -68,6 +81,66 @@
 > - **版本**：Android `3.28.0-offline` / versionCode `42`，PC `3.28.0`，前端项目记录版本 `3280`。
 >
 > 完整修复思路、实现方法和测试结果见下方「3.28.0 更新说明」；上一版本说明保留在「3.27.0 更新说明」。
+
+---
+
+## 3.34.0 更新说明
+
+本轮修复「出生点 / 矿点几率会建造在水面或火山岩浆上，位置不合理且没办法使用」，并把落点判定统一到最终成图地形；项目文件、TMX 数据结构与配方码格式均不变。
+
+### 一、发现并修复的问题
+
+1. **引擎布点不检查地形**：`add_command_centers` 只接收 `height_map_shape`（行列数），完全没有高度场，只把低分辨率海岸线矩阵当排序偏好，因此精确到地图格后指挥中心可以直接落在水/岩浆上。现在改为接收 `&Matrix`，候选格要求中心 3×3 全是陆地。
+2. **资源池只查中心一格**：`add_resource_pulls` 的 `walkable` 只判断 `height_map.get(r,c) > 0`，而资源池实际占 3×3，池边压到水/岩浆时游戏里那一片不可用。现在整块 3×3 都要求陆地。
+3. **成图平滑偷改地形**：`run_finalize` 的 `smooth_terrain_tiles` 会把孤立的 level=1 陆地削成 level=0（水/岩浆），而布点用的是平滑前的 `height_map`，快照导出的也是同一份旧高度场。出现「界面判定陆地、Ground 图层却是水」的割裂。现在把已放置落点的 3×3 footprint 加入保护掩码，并把平滑后的成图高度场写回 `state.height_map`。
+4. **火山主题的「水」其实是岩浆**：模板 3 的水体瓦片在游戏里是岩浆贴图，落在水上既不能建造也不能通行，症状更明显；上一问题在火山 / 山湖等中心水体模板上尤其高发。
+5. **离线版 JS 侧同样读到旧地形**：`spawnCellValid` / `resourceCellValid` / 智能布点 / 近家资源 / 起始建造者都读引擎快照的 `height_map`。现在在 `applyEngineResult` 这个所有生成流程的唯一收口处，先按最终 TMX 的 Ground 图层（复用既有 `TILE_HEIGHT` 反查表）还原成图高度场覆盖快照，再统一体检修复，之后所有逻辑自然读到正确地形。
+
+### 二、实现细节
+
+| 文件 | 修改 | 目的 |
+|---|---|---|
+| `app/src/main/assets/app.js` | 新增 `finalTerrainFromTmx` / `applyFinalTerrain` / `groundFootprintOk` / `resTerrainValid` / `nearestValidCell` / `syncUnitsMatrix` / `poolGidSet` / `mutateItemsFootprint` / `patchTmxItemsRemove` / `repairGroundPlacements`；`patchTmxUnits` 增加 `snap` 参数；`applyEngineResult` 接入成图真值同步与落点体检 | 修复层在 WASM 之外生效，覆盖 `quick_generate` / 分步 / 大地图 / 形态模板 / 择优生成 / 导出前重新生成全部路径 |
+| `original-rust-map-gen/src/algorithms/placement.rs` | 指挥中心 3×3 陆地硬约束、资源池 3×3 陆地判定 | 引擎源码与 JS 修复层同规则 |
+| `original-rust-map-gen/src/pipeline.rs` | 落点保护掩码、成图高度场写回、调用点传 `&height_map` | 平滑不再改写已放置落点，起始建造者与快照读到成图地形 |
+| `tools/placement-ground-test.js` | 新增端到端回归：按顶层语句切片抽取 app.js 真实函数 + 真实 WASM 引擎，9 组经典 / 形态组合，核对修复前后落点、Ground 图层逐格不变、Units 槽位一致 | 把缺陷固化为回归 |
+| `tools/smoke-test.mjs` | 版本锚点升级到 3.34.0 / versionCode 48 / PROJECT_FORMAT 3340，新增 3.34.0 JS / Rust / 测试脚本锚点 | 防止版本滚动遗漏关键入口 |
+| 版本相关 | `app.js` / `app/build.gradle.kts` / `desktop/Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `worker.js` / `desktop-bridge.js` | 跨端版本一致 |
+
+**落点体检流程**：读 Ground 图层 → 覆盖快照 `height_map` → 审计已放置的资源点（只看地形 / 墙线 / 悬崖，避免 `items_matrix` 自查误判）→ 清掉不合法点的 3×3 footprint → 在半径 8 / 14 格内按距离升序找合规位置重生（保留间距约束）→ 实在无空间则移除 → 同步 `items_matrix` / `units_matrix` 与 TMX 的 Items / Units 图层 → 提示用户迁移数量。修补只动 Units / Items 图层，Ground 图层逐格不变。
+
+### 三、兼容性与行为边界
+
+- **旧数据**：项目文件、偏好、参数方案、配方码格式均不变（`PROJECT_FORMAT = 3340` 仅版本标记），3.33.0 及更早的项目 / 配方码照常读取；导入的第三方 TMX 若 Ground 瓦片无法识别（>40% 未知）则跳过覆盖与体检，行为与旧版一致。
+- **WASM 未重编译**：本轮环境没有 Rust / wasm-bindgen 工具链，`app/src/main/assets/wasm-pkg/*` 保持 3.33.0 的二进制；Rust 源码改动在下次重编译时生效。**当前 APK / PC 构建无需重编译也已被 JS 侧修复层完整覆盖**——所有产出 TMX 的操作都经过 `applyEngineResult`。
+- **用户可见变化**：生成结束后可能提示「已把落在水面/岩浆上的 N 个出生点 / 矿点自动移到陆地」；极少数极端受限地形下合法区域不足时，会移除个别落点并如实计入提示。
+
+### 四、本轮验证
+
+| 检查 | 本轮执行结果 |
+|---|---|
+| `node --check`（app.js / worker.js / desktop-bridge.js / i18n.js / shape-worker.js / terrain-shapes.js / smoke-test.mjs / placement-ground-test.js）、`python -m py_compile tools/browser-tests/run.py` | **通过** |
+| `node tools/smoke-test.mjs` | **通过**：含 3.34.0 版本 / 成图真值 / 落点体检 / Rust 源码 / 近家资源 2～20 锚点 |
+| `node tools/placement-ground-test.js` | **通过**：9 组真实 WASM 场景，修复前不合格落点 **32～41**（引擎随机种子）→ 修复后 **0**，Ground 图层逐格不变、Units 槽位一致 |
+| `node tools/land-ratio-test.js` / `shape-sweep.js` / `preview-consistency-test.js` / `near-res-tests/run_all.js` | **通过**：225 组比例 + 270 组镜像（failures=0）/ 1080 组形态（bad=0）/ 14 组预览一致性 / TMX · 资源点 · 对称 · 确定性 · 配方码每点个数往返全部通过 |
+| Android / PC 构建、Playwright 浏览器全量回归 | **本轮环境无 JDK / Android SDK / Rust 工具链 / 浏览器，未验证**；不能宣称构建通过 |
+
+### 五、补充调整：近家资源每出生点个数 2～20
+
+把 3.9.0 起固定的「2 / 3 / 4 个」三档下拉，改为 **2～20 连续可调**的数字输入框；「距离范围」与近家资源算法本身（`pickResourcePoints` / `planNearSpawnResources`）不变，仍按直线距离环带、3×3 间距、陆路可达与镜像分组逐点补足，并在体检里按设置值判定达标。
+
+| 文件 | 修改 |
+|---|---|
+| `app/src/main/assets/index.html` | `nearResCount` 由 `<select>` 改为 `type="number"`（`min="2" max="20"`，默认 2） |
+| `app/src/main/assets/app.js` | 新增 `NEAR_RES_PER_SPAWN_MIN/MAX`（2 / 20）统一上限；偏好恢复、UI `onchange`、配方码 `encodeRecipe` / `decodeRecipe`、`applyRecipe` 五处校验全部改用该常量，输入值四舍五入并回写规范化结果 |
+| `tools/smoke-test.mjs` | 新增一致性锚点：HTML 上下限与代码常量、五处钳制 / 校验、旧下拉已移除、新回归脚本纳入 `run_all.js` |
+| `tools/near-res-tests/test_algo.js` | 新增 T9：`perSpawn=20` 时补满 20 个点且距离 / 间距约束仍成立 |
+| `tools/near-res-tests/test_recipe_per_spawn.js`、`run_all.js` | 新增配方码往返回归：2/3/4 旧值、5/10/20 新值、越界钳制、开关组合、码长与 CRC 不变 |
+| `tools/i18n/part1.txt`、`app/src/main/assets/i18n.js` | 移除随旧下拉失效的「2 个 / 3 个 / 4 个」三条词典条目（由 `build.py` 重建，词典 503 → 500 条）；数字输入框无需翻译 |
+
+**兼容性**：配方码字段布局、长度（44 字符）与 CRC 均不变——`perSpawn` 原本就占 1 字节的第 1～7 位，20 也在容量内；旧码（2/3/4）在新版照常读取，新版写出的 2～4 旧版也能读。**只有设置了 5～20 的配方码给 3.34.0 及更早的 App 会提示「配方码中的参数超出范围」**，属于预期的前向兼容边界，不是数据损坏。项目文件 / 偏好里超范围的值会被钳到 2～20。
+
+**验证**：`test_recipe_per_spawn.js` 15 项、`test_algo.js` T9 4 项、静态冒烟新增锚点全部通过；配方码 2/3/4/5/10/20 与越界值往返一致，码长恒为 44 字符。Android / PC 构建与 Playwright 浏览器回归本轮环境仍不具备，未执行。
 
 ---
 
@@ -2073,7 +2146,7 @@ cd tools/near-res-tests && node run_all.js
 
 ### 四、UI 与动效
 
-- 「地图基本参数」卡片的资源点数量下面新增「近家资源点」开关 + 「每个出生点」数量（2/3/4）+ 距离范围（格）两个输入框，带折叠淡出效果（关闭时整块变暗禁用，不是直接隐藏，保留布局位置）。
+- 「地图基本参数」卡片的资源点数量下面新增「近家资源点」开关 + 「每个出生点」数量（2/3/4）+ 距离范围（格）两个输入框，带折叠淡出效果（关闭时整块变暗禁用，不是直接隐藏，保留布局位置）。（该数量在 3.34.0 补充调整中已放宽为 2～20 连续可调，见「3.34.0 更新说明 · 五」。）
 - 出生点控制台新增「补齐近家资源」按钮（供导入地图手动触发）。
 - 图层行新增「近家圈」chip（快捷键 **N**），选中出生点时在画布上画出 10～20 格的双层圆环，环带内填充淡色、边线呼吸发光 + 流动虚线，与「接敌路线」图层的虚线流动是同一手法（复用 `now`/`performance.now()` 驱动的正弦呼吸 + 虚线偏移）。
 - 近家资源点在画布上有一圈细描边，与引擎随机放置的资源点区分开（纯视觉提示，不影响判定/导出）；新放置时有一个从上方淡入落下的小动效（380ms ease-out），和出生点的弹性缩放弹出动效是同一套「按坐标记录时间戳、渲染时按经过时间算当前帧状态」的模式。

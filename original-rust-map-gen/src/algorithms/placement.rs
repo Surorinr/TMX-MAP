@@ -167,9 +167,14 @@ pub(crate) fn add_resource_pulls(
         if r >= rows || c >= cols || r < min_r || r > max_r || c < min_c || c > max_c {
             return false;
         }
-        // Center must be on land.
-        if height_map.get(r, c) <= 0 {
-            return false;
+        // 3.34.0：资源池是 3x3 footprint，只检查中心格会让池边压到水/岩浆上，
+        // 游戏里这一格不可用（火山主题的水即岩浆）。整块都必须是陆地。
+        for dr in -1isize..=1 {
+            for dc in -1isize..=1 {
+                let rr = r as isize + dr, cc = c as isize + dc;
+                if rr < 0 || cc < 0 || rr >= rows as isize || cc >= cols as isize { return false; }
+                if height_map.get(rr as usize, cc as usize) <= 0 { return false; }
+            }
         }
         // 3x3 footprint must not already be occupied.
         if has_non_zero_in_radius(items_matrix, r, c, 1) {
@@ -341,12 +346,12 @@ pub(crate) fn add_command_centers(
     randomized_matrix: &Matrix,
     num_centers: i32,
     mirroring: &str,
-    height_map_shape: (usize, usize),
+    height_map: &Matrix,
     items_matrix: Option<&Matrix>,
     wall_matrix: Option<&Matrix>,
 ) -> Result<Matrix, String> {
     let requested = (num_centers.max(0) as usize).min(MAX_COMMAND_CENTERS);
-    let (rows, cols) = height_map_shape;
+    let (rows, cols) = (height_map.rows, height_map.cols);
     let mut result = Matrix::zeros(rows, cols);
     if requested == 0 || rows == 0 || cols == 0 { return Ok(result); }
 
@@ -371,6 +376,15 @@ pub(crate) fn add_command_centers(
 
     let walkable = |r: usize, c: usize| -> bool {
         if r >= rows || c >= cols || r < min_r || r > max_r || c < min_c || c > max_c { return false; }
+        // 3.34.0：指挥中心必须整块落在陆地上。旧版完全不检查 height_map，只把低分辨率
+        // 海岸线当排序偏好，精确到地图格后常把出生点放到水/岩浆（火山主题的水即岩浆）上。
+        for dr in -1isize..=1 {
+            for dc in -1isize..=1 {
+                let rr = r as isize + dr, cc = c as isize + dc;
+                if rr < 0 || cc < 0 || rr >= rows as isize || cc >= cols as isize { return false; }
+                if height_map.get(rr as usize, cc as usize) <= 0 { return false; }
+            }
+        }
         if let Some(items) = items_matrix { if has_non_zero_in_radius(items, r, c, 2) { return false; } }
         if let Some(walls) = wall_matrix { if has_equals_one_in_radius(walls, r, c, 1) { return false; } }
         true

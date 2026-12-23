@@ -134,5 +134,17 @@ function check(name, cond, detail) {
   check('T8 perSpawn=4 honored', added.length === 4, `got ${added.length}`);
 }
 
+// --- Test 9: 每点个数放宽到 20 后算法仍能补满，且距离 / 间距约束仍成立 ---
+{
+  const s = makeFlatMap(80, 80);
+  const spawns = [[40, 40]];
+  const { added, tier } = planNearSpawnResources(s, spawns, { perSpawn: 20 });
+  check('T9 perSpawn=20 honored', added.length === 20, `got ${added.length}, tier=${tier}`);
+  const keys = new Set(added.map(a => keyOf(a.p)));
+  check('T9 no duplicate points', keys.size === added.length);
+  check('T9 all points within [10,20]', added.every(a => { const d = Math.hypot(a.p[0]-40, a.p[1]-40); return d >= 10 - 1e-9 && d <= 20 + 1e-9; }));
+  check('T9 min separation >= 4', added.every((a, i) => added.every((b, j) => i === j || Math.hypot(a.p[0]-b.p[0], a.p[1]-b.p[1]) >= 4)));
+}
+
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL ALGORITHM TESTS PASSED');
 process.exit(failures ? 1 : 0);

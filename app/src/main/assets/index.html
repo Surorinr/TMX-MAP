@@ -101,7 +101,7 @@
     <div id="densityHint" class="density-hint" hidden role="status" aria-live="polite"></div>
     <label class="switch-row" id="nearResRow"><span>近家资源点 <em class="new-tag">新</em> <small>每个出生点周边 10–20 格内自动补足</small></span><button id="nearResToggle" class="switch on" role="switch" aria-checked="true" type="button"><i></i></button></label>
     <div class="field-grid compact-fields" id="nearResFields">
-      <label><span>每个出生点</span><select id="nearResCount"><option value="2" selected>2 个</option><option value="3">3 个</option><option value="4">4 个</option></select></label>
+      <label><span>每个出生点</span><input id="nearResCount" type="number" value="2" min="2" max="20" inputmode="numeric"></label>
       <label class="span2"><span>距离范围（格，直线距离）</span><span class="near-res-range"><input id="nearResMin" type="number" value="10" min="4" max="120" inputmode="numeric"><small>至</small><input id="nearResMax" type="number" value="20" min="4" max="160" inputmode="numeric"></span></label>
     </div>
     <div class="size-presets" aria-label="尺寸预设"><span>尺寸预设</span><button data-size="80">80²</button><button data-size="120">120²</button><button data-size="160">160²</button><button data-size="256">256²</button><button data-size="400">400²</button></div>

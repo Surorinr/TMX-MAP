@@ -188,7 +188,16 @@ async function patchTmxItems(tmx, addPoints) {
   }
   return { tmx: new TextEncoder().encode(xml.slice(0, tagEnd + 1) + body + xml.slice(dataEnd)), changed: true };
 }
-/** 3.3.0：读回 TMX，逐个核对「出生点 i 的坐标」与「team = i 的指挥中心坐标」，保证导出结果与界面编号完全一致 */
+/* ------------------------------------------------------------------ 3.34.0：成图地形真值 + 落点体检
+ * 问题：引擎在 run_finalize 里做瓦片平滑（smooth_terrain_tiles）时，局部 level=1 的陆地会被削成水；
+ *   而 add_command_centers / add_resource_pulls 用的是平滑前的 height_map，add_command_centers 甚至完全
+ *   不检查高度。于是界面判定「陆地」的落点，在导出的 TMX 里可能是水；火山等模板的水瓦片就是岩浆贴图，
+ *   表现为「出生点 / 矿点建在水面或岩浆上，不能用」。
+ * 修复：以最终 TMX 的 Ground 图层为真值还原高度场（>0 可建造，<=0 水/岩浆），覆盖引擎快照的 height_map，
+ *   让 spawnCellValid / resourceCellValid / 智能布点 / 近家资源 / 起始建造者全部按成图判定；
+ *   再把已经落在水/岩浆上的出生点与资源点就近移到合法陆地（或移除），并同步 Units / Items 图层。
+ * 这一层在 WASM 之外生效，因此无需重新编译引擎即可覆盖 Android / PC 现有构建。
+ */
 
 const NEAR_RES_DEFAULTS = { enabled: true, perSpawn: 2, min: 10, max: 20 };
 

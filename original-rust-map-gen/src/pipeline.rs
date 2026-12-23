@@ -506,7 +506,7 @@ pub fn run_place_cc_random(state: &mut WizardState) -> Result<(), String> {
         &randomized_matrix,
         state.num_command_centers,
         &state.mirroring,
-        (height_map.rows, height_map.cols),
+        &height_map,
         Some(&items_matrix),
         wall_arg,
     )?;
@@ -890,7 +890,21 @@ pub fn run_finalize(
         .as_ref()
         .filter(|wm| wm.data.iter().any(|v| *v != 0))
         .map(|wm| wall_protection_mask(wm, 3));
-    let protected = protection_mask.as_deref();
+    // 3.34.0：已放置的指挥中心 / 资源池的 3x3 footprint 也加入保护掩码。
+    // smooth_terrain_tiles 会把孤立的 level=1 陆地削成 level=0（水/岩浆），
+    // 旧版因此出现「布点时是陆地、成图后变成水」的落点；保护后平滑不再改写它们。
+    let mut placement_protected = protection_mask.unwrap_or_else(|| vec![false; h * w]);
+    for (r, c) in state.cc_positions.iter().copied().chain(state.resource_positions.iter().copied()) {
+        for dr in -1isize..=1 {
+            for dc in -1isize..=1 {
+                let rr = r as isize + dr, cc = c as isize + dc;
+                if rr >= 0 && cc >= 0 && (rr as usize) < h && (cc as usize) < w {
+                    placement_protected[rr as usize * w + cc as usize] = true;
+                }
+            }
+        }
+    }
+    let protected = Some(placement_protected.as_slice());
 
     for (level, tile_set) in TERRAIN_LEVELS.iter().rev() {
         smooth_terrain_tiles(&mut height_map, &mut id_matrix, *level, tile_set, protected);
@@ -969,6 +983,9 @@ pub fn run_finalize(
         }
     }
 
+    // 3.34.0：把平滑后的成图高度场写回状态。write_tmx 的起始建造者落点与
+    // 快照导出都依赖 state.height_map，必须与最终 Ground 图层一致。
+    state.height_map = Some(height_map.clone());
     state.id_matrix = Some(id_matrix.clone());
     state.items_matrix = Some(items_matrix.clone());
     state.completed_step = state.completed_step.max(WizardStep::Finalize as i32);
