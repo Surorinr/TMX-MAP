@@ -76,6 +76,15 @@
     // 3.33.0：海岸线网格方格的无障碍标签（读屏器会朗读每个方格是陆地还是水域）
     [/^海岸线方格 (\d+),(\d+)：陆地$/, ['Coastline cell $1,$2: land', 'Case de côte $1,$2 : terre', 'Küstenfeld $1,$2: Land', '海岸線マス $1,$2：陸地', '해안선 칸 $1,$2: 육지', 'Клетка берега $1,$2: суша', 'Casilla de costa $1,$2: tierra']],
     [/^海岸线方格 (\d+),(\d+)：水域$/, ['Coastline cell $1,$2: water', 'Case de côte $1,$2 : eau', 'Küstenfeld $1,$2: Wasser', '海岸線マス $1,$2：水域', '해안선 칸 $1,$2: 물', 'Клетка берега $1,$2: вода', 'Casilla de costa $1,$2: agua']],
+    // 3.36.0：视图方案 / 镜像联动 / 实景大图 / 资源点单独删除
+    [/^视图方案：(.+)$/, ['View: $1', 'Vue : $1', 'Ansicht: $1', '表示：$1', '보기: $1', 'Вид: $1', 'Vista: $1']],
+    [/^玩家 (\d+) 已移动到 (\d+), (\d+)（队伍 ([AB]) 保持不变）$/, ['Player $1 moved to $2, $3 (still team $4)', 'Joueur $1 déplacé en $2, $3 (toujours équipe $4)', 'Spieler $1 nach $2, $3 verschoben (weiter Team $4)', 'プレイヤー $1 を $2, $3 に移動（チーム $4 のまま）', '플레이어 $1을(를) $2, $3(으)로 이동 (팀 $4 유지)', 'Игрок $1 перемещён в $2, $3 (команда $4 без изменений)', 'Jugador $1 movido a $2, $3 (sigue en el equipo $4)']],
+    [/^玩家 (\d+) 已移动到 (\d+), (\d+)（镜像玩家 ([\d、]+) 已联动）$/, ['Player $1 moved to $2, $3 (mirrored: $4)', 'Joueur $1 déplacé en $2, $3 (symétriques : $4)', 'Spieler $1 nach $2, $3 verschoben (gespiegelt: $4)', 'プレイヤー $1 を $2, $3 に移動（ミラー：$4）', '플레이어 $1을(를) $2, $3(으)로 이동 (대칭: $4)', 'Игрок $1 перемещён в $2, $3 (зеркальные: $4)', 'Jugador $1 movido a $2, $3 (simétricos: $4)']],
+    [/^玩家 (\d+) 已移动到 (\d+), (\d+)$/, ['Player $1 moved to $2, $3', 'Joueur $1 déplacé en $2, $3', 'Spieler $1 nach $2, $3 verschoben', 'プレイヤー $1 を $2, $3 に移動', '플레이어 $1을(를) $2, $3(으)로 이동', 'Игрок $1 перемещён в $2, $3', 'Jugador $1 movido a $2, $3']],
+    [/^实景大图已保存：(.+)$/, ['Image saved: $1', 'Image enregistrée : $1', 'Bild gespeichert: $1', '画像を保存しました：$1', '이미지 저장됨: $1', 'Изображение сохранено: $1', 'Imagen guardada: $1']],
+    [/^只删这 (\d+) 个$/, ['Only these $1', 'Seulement ces $1', 'Nur diese $1', 'この $1 個だけ削除', '이 $1개만 삭제', 'Только эти $1', 'Solo estos $1']],
+    [/^已删除 (\d+) 个资源点$/, ['$1 resources deleted', '$1 ressources supprimées', '$1 Ressourcen gelöscht', '資源を $1 個削除しました', '자원 $1개 삭제됨', 'Удалено ресурсов: $1', '$1 recursos eliminados']],
+    [/^(\d+) 位玩家的地盘明显偏小$/, ['$1 players have clearly less territory', '$1 joueurs ont nettement moins de territoire', '$1 Spieler haben deutlich weniger Gebiet', '$1 人の領地が明らかに狭い', '$1명의 영토가 눈에 띄게 작음', 'Игроков с заметно меньшей территорией: $1', '$1 jugadores tienen claramente menos territorio']],
     // 通用「A（B）」：只有括号内外都翻译成功才改写，否则保持原文（不会出现中文配半角括号）
     [/^(.+?)（(.+)）$/, ['$1 ($2)', '$1 ($2)', '$1 ($2)', '$1（$2）', '$1 ($2)', '$1 ($2)', '$1 ($2)'], true]
   ];

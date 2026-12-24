@@ -325,8 +325,10 @@ function localReachable(s, from, to, rows, cols, maxR) {
  *  A 严格（陆路可达 + 离其它出生点≥NEAR_RES_SPAWN_SEP）→ B 放宽可达性 → C 再放宽离其它出生点的距离。
  *  候选格先按离出生点的距离升序排列（优先就近），再用出生点坐标播种的随机数在等距小窗口内打乱，
  *  兼顾「就近」与「同样条件下带点随机」。*/
+/*  3.36.0 修复：taken = 本次已为其他出生点选中的点。旧版只排除「完全同一格」，相邻出生点的环带重叠时会把两个 3×3 资源池叠在一起
+ *  （每点 6 个、120×120 时实测出现 2 处重叠，甚至同一格重复），导出的瓦片互相覆盖。 */
 
-function pickResourcePoints(s, spawn, { min, max, count }, rows, cols, reserved, others, edgeMargin = 1) {
+function pickResourcePoints(s, spawn, { min, max, count }, rows, cols, reserved, others, edgeMargin = 1, taken = []) {
   if (count <= 0) return { points: [], tier: 'none' };
   const rng = seededRng(hashSeed(spawn[0], spawn[1], count));
   const r0 = Math.max(0, spawn[0] - max), r1 = Math.min(rows - 1, spawn[0] + max);
@@ -344,7 +346,8 @@ function pickResourcePoints(s, spawn, { min, max, count }, rows, cols, reserved,
     for (let k = end - 1; k > i; k--) { const j = i + Math.floor(rng() * (k - i + 1)); const t = cands[k]; cands[k] = cands[j]; cands[j] = t; }
   }
   const chosen = [];
-  const sepOk = cd => chosen.every(p => Math.hypot(p.r - cd.r, p.c - cd.c) >= NEAR_RES_SEP);
+  const sepOk = cd => chosen.every(p => Math.hypot(p.r - cd.r, p.c - cd.c) >= NEAR_RES_SEP)
+    && taken.every(p => Math.hypot(p[0] - cd.r, p[1] - cd.c) >= NEAR_RES_SEP);
   const tryPick = predicate => {
     for (const cd of cands) {
       if (chosen.length >= count) break;
@@ -394,7 +397,7 @@ function planNearSpawnResources(s, spawns, opts = {}) {
   const existing = (s.resource_positions || []).map(p => [p[0], p[1]]);
   const reserved = new Set(existing.map(keyOf));
   const groups = groupSpawnOrbits(spawns, rows, cols);
-  const added = [];
+  const added = [], taken = []; // taken：本轮已选中的点，所有出生点共用
   const countNear = sp => existing.filter(p => { const d = Math.hypot(p[0] - sp[0], p[1] - sp[1]); return d >= min && d <= max; }).length;
   let worstTier = null;
   const rankTier = { A: 0, B: 1, C: 2, partial: 3, none: 4 };
@@ -403,8 +406,8 @@ function planNearSpawnResources(s, spawns, opts = {}) {
     const primary = group[0], spawnP = spawns[primary.idx];
     const need = Math.max(0, perSpawn - countNear(spawnP));
     const others = spawns.filter((_, i) => i !== primary.idx);
-    const picked = need > 0 ? pickResourcePoints(s, spawnP, { min, max, count: need }, rows, cols, reserved, others) : { points: [], tier: 'none' };
-    picked.points.forEach(p => { reserved.add(keyOf(p)); added.push({ owner: primary.idx, p }); });
+    const picked = need > 0 ? pickResourcePoints(s, spawnP, { min, max, count: need }, rows, cols, reserved, others, 1, taken) : { points: [], tier: 'none' };
+    picked.points.forEach(p => { reserved.add(keyOf(p)); taken.push(p); added.push({ owner: primary.idx, p }); });
     if (need > 0) worstTier = worstTier ? worse(worstTier, picked.tier) : picked.tier;
     for (let gi = 1; gi < group.length; gi++) {
       const mem = group[gi], memSpawn = spawns[mem.idx];
@@ -419,17 +422,18 @@ function planNearSpawnResources(s, spawns, opts = {}) {
           if (fr < 0 || fc < 0 || fr >= rows || fc >= cols) continue;
           if (reserved.has(keyOf([fr, fc]))) continue;
           if (!resourceCellValid(s, fr, fc, { edgeMargin: 1 })) continue;
+          if ([...taken, ...got].some(p => Math.hypot(p[0] - fr, p[1] - fc) < NEAR_RES_SEP)) continue;
           got.push([fr, fc]);
         }
       }
       let tierM = got.length >= needM ? (flipFn ? 'A' : 'none') : null;
       if (got.length < needM) {
         const othersM = spawns.filter((_, i) => i !== mem.idx);
-        const extra = pickResourcePoints(s, memSpawn, { min, max, count: needM - got.length }, rows, cols, reserved, othersM);
+        const extra = pickResourcePoints(s, memSpawn, { min, max, count: needM - got.length }, rows, cols, reserved, othersM, 1, [...taken, ...got]);
         got = got.concat(extra.points);
         tierM = got.length >= needM ? (tierM && tierM !== 'A' ? tierM : extra.tier) : (extra.tier === 'none' ? (tierM || 'partial') : extra.tier);
       }
-      got.forEach(p => { reserved.add(keyOf(p)); added.push({ owner: mem.idx, p }); });
+      got.forEach(p => { reserved.add(keyOf(p)); taken.push(p); added.push({ owner: mem.idx, p }); });
       worstTier = worstTier ? worse(worstTier, tierM || 'none') : (tierM || 'none');
     }
   }

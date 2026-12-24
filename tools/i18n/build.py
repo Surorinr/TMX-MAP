@@ -4,7 +4,7 @@
 import json, sys, os
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 D = {}; errs = []
-for f in ['part1.txt', 'part2.txt', 'part3.txt']:
+for f in ['part1.txt', 'part2.txt', 'part3.txt', 'part4.txt']:  # part4：3.36.0 新增
     for n, line in enumerate(open(f, encoding='utf-8'), 1):
         line = line.rstrip('\n')
         if not line.strip(): continue

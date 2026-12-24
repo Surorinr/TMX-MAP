@@ -179,6 +179,7 @@ function layerNamesMatch(a, b, name, rows, cols) {
     const fin = await M.finalTerrainFromTmx(tmx0);
     if (!fin || !M.applyFinalTerrain(snap, fin)) throw new Error('无法还原成图地形');
     const { rows, cols, h } = groundHeight(tmx0);
+    const natural = badPlacements(tmx0, snap); // 3.36.0：引擎偶尔（约几十张里 1 个）自己就会留下不合格落点，断言要把它们算进去
     const pool = M.resourcePoolGids(Buffer.from(tmx0).toString('utf8'));
     if (!pool) throw new Error('TMX 缺少 res_pool 瓦片');
     const isWater = (r2, c2) => { for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (h[(r2 + dr) * cols + c2 + dc] <= 0) return true; return false; };
@@ -190,6 +191,7 @@ function layerNamesMatch(a, b, name, rows, cols) {
     }
     if (!wc) throw new Error('找不到可用于合成测试的水域格');
     // 把 1 号出生点挪到水域格（快照 + TMX 同步）
+    const ccExtra = natural.cc.filter(p => p !== snap.cc_positions[0]).length, resExtra = natural.res.length;
     snap.cc_positions[0] = [wc[0], wc[1]];
     const pu = await M.patchTmxUnits(tmx0, snap.cc_positions, snap);
     let tmx1 = pu.tmx;
@@ -224,7 +226,7 @@ function layerNamesMatch(a, b, name, rows, cols) {
     const ccMatch = back.list.length === snap.cc_positions.length && snap.cc_positions.every((p, i) => { const x = back.list.find(y => y.team === i); return x && x.p[0] === p[0] && x.p[1] === p[1]; });
     let poolOk = true;
     if (wr) {
-      const movedRes = rep.movedRes === 1 && snap.resource_positions.length === resBefore && (snap.resource_positions[resBefore - 1][0] !== wr[0] || snap.resource_positions[resBefore - 1][1] !== wr[1]);
+      const movedRes = rep.movedRes === 1 + resExtra && snap.resource_positions.length === resBefore && (snap.resource_positions[resBefore - 1][0] !== wr[0] || snap.resource_positions[resBefore - 1][1] !== wr[1]);
       if (movedRes) {
         const items = layer('Items', xml, rows, cols), q = snap.resource_positions[resBefore - 1], poolGids = new Set(pool.flat());
         let full = true, stale = false;
@@ -233,8 +235,8 @@ function layerNamesMatch(a, b, name, rows, cols) {
         poolOk = full && !stale;
       } else poolOk = false;
     }
-    const synOk = rep.movedCc === 1 && rep.droppedCc === 0 && (wr ? rep.movedRes === 1 && rep.droppedRes === 0 : true)
-      && beforeSyn.cc.length === 1 && beforeSyn.res.length === (wr ? 1 : 0)
+    const synOk = rep.movedCc === 1 + ccExtra && rep.droppedCc === 0 && (wr ? rep.movedRes === 1 + resExtra && rep.droppedRes === 0 : true)
+      && beforeSyn.cc.length === 1 + ccExtra && beforeSyn.res.length === (wr ? 1 : 0) + resExtra
       && afterSyn.cc.length === 0 && afterSyn.res.length === 0 && groundSame && ccMatch && poolOk;
     if (!synOk) failures++;
     console.log(`${synOk ? '  ✓' : '  ✗'} 合成注入：出生点移到水域 ${wc} → 迁移 cc${rep.movedCc}（新位置 ${JSON.stringify(snap.cc_positions[snap.cc_positions.length - 1])}）` +

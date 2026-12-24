@@ -2229,3 +2229,13 @@ body.fx-off[data-fx="neon"] .fx-c::after{opacity:0!important}
 @media (min-width:900px){.sidebar-scroll{scrollbar-gutter:stable}}
 @media (max-width:420px){.view-preset-row{gap:5px}.vpr-btn{padding:3px 8px}}
 @media (prefers-reduced-motion: reduce){.vpr-btn.pulse{animation:none!important}.vpr-btn{transition:none!important}}
+
+/* ==== 3.36.0 实景贴图 / 镜像联动 ==== */
+.chip-tiles.active{background:linear-gradient(100deg,#7a5a34,#4f7d3f 55%,#2f6f86);border-color:color-mix(in srgb,#fff 35%,transparent);color:#fff}
+.map-controls #tilesBtn{position:relative}
+.map-controls #tilesBtn.is-new::after{content:"";position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;background:var(--gold,#ffbd5a);will-change:transform;animation:tilesNew .5s 1.2s var(--ease-spring,ease-out) both}
+@keyframes tilesNew{from{transform:scale(0)}to{transform:scale(1)}}
+/* 实景里墙体是真实悬崖贴图，图例中的橙色「墙体」不再适用 */
+.tiles-on .legend-item:has(.legend-dot.wall){opacity:.35}
+#linkToggle.active{border-color:color-mix(in srgb,#b88cff 60%,transparent);background:color-mix(in srgb,#b88cff 20%,transparent);color:var(--text)}
+@media (prefers-reduced-motion:reduce){.map-controls #tilesBtn.is-new::after{animation:none}}

@@ -19,6 +19,10 @@ python3 tools/browser-tests/run.py
 只跑第 11 / 12 / 13 节：`ONLY=11`（或 12、13）`python3 tools/browser-tests/run.py`。
 后台运行时请用 `setsid nohup … &`，并注意不要用 `pkill -f run.py`（会连同发出命令的 shell 一起结束）。
 
+3.36.0 第 21 节（24 项）：重新完成后旧墙不残留、清空墙体可撤销、近家资源不重叠且 TMX 读回一致、出生点编号 / 队伍保持、自由混战路线、
+图层及时刷新、滚轮接管动画、镜像联动与方向键微调、实景贴图与大图导出、候选包建造者落点、数据库自动重连、新文案译文、手机布局。
+`ONLY=1` 只跑第 1～10 节；`ONLY=21` 只跑第 21 节。单核机器请逐节运行，不要并行，否则计时类用例会误报。
+
 **局限**：桌面 Chromium 不等于 Android WebView / Tauri WebView；Kotlin / Rust 原生层不在此测试范围内。
 
 

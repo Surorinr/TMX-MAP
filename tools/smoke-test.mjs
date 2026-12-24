@@ -63,8 +63,22 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.35.0 / 项目格式 3350', app.includes("const APP_VERSION = '3.35.0'") && app.includes('const PROJECT_FORMAT = 3350'));
-  check('3.35.0 Worker / PC 桥接标注已同步', worker.includes('3.35.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.35.0'));
+  check('前端版本为 v3.36.0 / 项目格式 3360', app.includes("const APP_VERSION = '3.36.0'") && app.includes('const PROJECT_FORMAT = 3360'));
+  check('3.36.0 Worker / PC 桥接标注已同步', worker.includes('3.36.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.36.0'));
+  check('3.36.0 实景贴图渲染器：脚本先于 app.js 加载、五份蓝图的瓦片集都有内嵌贴图、图层 / 样式 / 命令齐全', await (async () => {
+    const tv = await readFile(resolve(ROOT, 'tile-view.js'), 'utf8');
+    const bpOk = await Promise.all([1, 2, 3, 4, 5].map(async i => {
+      const t = await readFile(resolve(ROOT, `blueprints/generator_blueprint${i}.tmx`), 'utf8');
+      return (t.match(/<tileset\b/g) || []).length === (t.match(/"embedded_png"/g) || []).length;
+    }));
+    return bpOk.every(Boolean) && html.indexOf('tile-view.js') > 0 && html.indexOf('tile-view.js') < html.indexOf('src="app.js"')
+      && ['readTilesets', 'loadTilesets', 'class Scene', 'coverage()'].every(k => tv.includes(k))
+      && ['id="layerTiles"', 'id="tilesBtn"', 'id="linkToggle"', 'data-vp="real"', 'value="tiles"'].every(k => html.includes(k))
+      && ['async function ensureTiles', 'function setTilesLayer', 'async function exportTilesImage', "id: 'tilespng'"].every(k => app.includes(k));
+  })());
+  check('3.36.0 缺陷修复锚点（旧墙残留 / 清空可撤销 / 资源读回 / 编号与队伍保持 / 混战路线 / 图层刷新）',
+    ['async function finalizeOnEngine', 'function wallStateSig', 'async function stepBrush', 'function rehomeSpawns', 'function carryTeams', 'function manualTeam', 'async function syncSpawnsToEngine', 'const centers = Uint8Array.from(itemsRaw', 'taken.every(', 'if (!terrTimer) terrTimer', 'if (!routeTimer)', 'if (!symTimer)', '(a?.ffa && a.n >= 2)', 'function stopViewAnim'].every(k => app.includes(k))
+    && !app.includes("await run('run_finalize', { blueprintXml: await blueprint() }, '正在重新生成 TMX…')"));
   check('3.34.0 成图地形真值与落点体检（水面 / 岩浆上的出生点与矿点修复）', await (async () => {
     const rs1 = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/algorithms/placement.rs'), 'utf8');
     const rs2 = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/pipeline.rs'), 'utf8');
@@ -89,7 +103,7 @@ try {
       && rs2.includes('state.height_map = Some(height_map.clone())')
       && wasm.length > 560000
       && ['const badRes = res.filter(p => !groundFootprintOk(s, p[0], p[1], 1));', 'const badCc = cc.filter(p => !groundFootprintOk(s, p[0], p[1], 1));',
-        'Math.max(Math.abs(q[0] - r), Math.abs(q[1] - c)) > 4', 'if (pool) {', 'const noFalseMove = (before.cc.length + before.res.length > 0) || touched === 0;'].every(k => app.includes(k) || testSrc.includes(k))
+        'Math.max(Math.abs(q[0] - r), Math.abs(q[1] - c)) > 4', 'if (pool && badRes.length) {', 'const noFalseMove = (before.cc.length + before.res.length > 0) || touched === 0;'].every(k => app.includes(k) || testSrc.includes(k))
       && !app.includes('function resTerrainValid');
   })());
   check('近家资源每出生点个数 2～20 连续可调（HTML 上限 / 偏好 / 配方码 / UI 事件一致）', await (async () => {
@@ -137,7 +151,7 @@ try {
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 49') && gradleConfig.includes('versionName = "3.35.0-offline"') && cargoConfig.includes('version = "3.35.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.35.0"') && tauriConfig.includes('"version": "3.35.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 50') && gradleConfig.includes('versionName = "3.36.0-offline"') && cargoConfig.includes('version = "3.36.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.36.0"') && tauriConfig.includes('"version": "3.36.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';

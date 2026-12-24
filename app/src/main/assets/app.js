@@ -1,5 +1,8 @@
 /*
  * 铁锈战争地图生成器 · TMX MapForge Offline
+ * 版本 3.36.0 —— 新增实景贴图（tile-view.js：用 TMX 自带贴图显示游戏内画面，可导出大图）、镜像联动移动、方向键微调、多边形逐点撤销、
+ *              随机资源点单独删除；修复重新完成后旧墙瓦片残留、清空墙体无法撤销、近家资源池重叠与 TMX 读回丢点、
+ *              出生点编号 / 队伍被打乱、自由混战路线不可用、图层延迟刷新等缺陷；跨平台版本滚动。
  * 版本 3.35.0 —— 修复 3.34.0 引擎源码语法错误并重新编译 WASM（3×3 陆地硬约束真正生效）；
  *              移除随落点随机的平滑保护掩码（恢复配方码地形可复现性）；手动放置补 3×3 陆地校验；
  *              落点体检只迁移真正压在水/岩浆上的落点，不再误迁墙边 / 分层高地上的合法落点；跨平台版本滚动。
@@ -109,8 +112,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.35.0';
-const PROJECT_FORMAT = 3350; // 3.35.0：WASM 引擎重编译 + 落点体检精确化（项目载荷结构不变，旧项目照常读取）
+const APP_VERSION = '3.36.0';
+const PROJECT_FORMAT = 3360; // 3.36.0：项目载荷结构不变；3.35.0：WASM 引擎重编译 + 落点体检精确化（项目载荷结构不变，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -232,10 +235,13 @@ const S = {
   polygons: [], drawingPolygon: null, selectedPolygonId: null, selectedEdgeIndex: null,
   polygonSeq: 1, polyUndo: [], polyRedo: [],
   randomResourceKeys: new Set(),
+  brushOps: [], brushRedo: [], // 3.36.0：画笔操作记录（笔触 / 清空），见 stepBrush
+  bakedWalls: null,        // 3.36.0：最近一次完成地图时写进引擎 items 图层的墙体状态
+  linkMirror: false,       // 3.36.0：移动出生点时联动镜像玩家
   smartPlacement: true, autoSave: true, animate: true,
   orientMode: 'auto',      // 3.10.0：'auto' | 'portrait' | 'landscape'（Android 原生层持久化，网页只做显示与兼容备份）
   orientLegacy: false,     // 3.10.0：3.9.0 及更早版本只保存了 orient=true，首次启动时用于迁移
-  layers: { terrain: true, spawns: true, resources: true, walls: true, grid: false, territory: false, routes: false, nearRes: true, symmetry: false, spots: false }, // 3.19.0：symmetry = 对称检查图层；3.20.0：spots = 落点热力
+  layers: { terrain: true, spawns: true, resources: true, walls: true, grid: false, territory: false, routes: false, nearRes: true, symmetry: false, spots: false, tiles: false }, // 3.36.0：tiles = 实景贴图；3.19.0：symmetry = 对称检查图层；3.20.0：spots = 落点热力
   view: { zoom: 1, x: 0, y: 0, fitted: false },
   locked: false,
   fadeStart: 0,
@@ -1027,7 +1033,20 @@ function sideTeam(p, s = S.snapshot) {
   if (m === 'diagonal2' && rows === cols) return r + c < rows - 1 ? 'A' : 'B';
   return c < cols / 2 ? 'A' : 'B';
 }
-function teamOf(p, i) { if (isFFA()) return 'P' + (i | 0); return S.teamOverrides.get(keyOf(p)) || sideTeam(p) || (i % 2 ? 'B' : 'A'); }
+/* 3.36.0 修复：手动队伍只接受 A / B。自由混战里拖动出生点时，旧版把 'P4' 这样的混战标记写进了 teamOverrides，切回两队对抗后
+ * 该玩家的队伍变成 P4：领地统计出现 NaN、队伍下拉框空白。写入端（moveSpawn）与旧项目读取端也同步过滤。 */
+function manualTeam(key) { const t = S.teamOverrides.get(key); return t === 'A' || t === 'B' ? t : null; }
+function teamOf(p, i) { if (isFFA()) return 'P' + (i | 0); return manualTeam(keyOf(p)) || sideTeam(p) || (i % 2 ? 'B' : 'A'); }
+/** 3.36.0：出生点换位置时把手动队伍带过去；换边后按边推断的队伍会变，此时也写成手动队伍，保证「玩家编号 ↔ 队伍」不变 */
+function carryTeams(from, to, teams, s = S.snapshot) {
+  const had = from.map(p => manualTeam(keyOf(p))), moved = from.map((p, i) => !!to[i] && keyOf(p) !== keyOf(to[i]));
+  from.forEach((p, i) => { if (moved[i]) S.teamOverrides.delete(keyOf(p)); });
+  to.forEach((p, i) => {
+    if (!p || !moved[i]) return;
+    const want = isFFA() ? had[i] : teams[i];
+    if ((want === 'A' || want === 'B') && (had[i] || (!isFFA() && sideTeam(p, s) !== want))) S.teamOverrides.set(keyOf(p), want);
+  });
+}
 /* 3.3.0：「A/B 交替」时，B 队按「A[i] 的镜像点」重新配对 —— 玩家 1 与玩家 2、玩家 3 与玩家 4……互为镜像对手，
  * 旧实现按列表顺序硬拼，常出现玩家 1 的对位点在地图另一角。 */
 /** 3.19.0：FFA 槽位——绕地图中心顺时针编号；保留原玩家 1 的位置作为起点（「设为玩家 1」后再增删出生点也不会被改回去） */
@@ -1179,6 +1198,7 @@ function syncLocal(type, dir) {
  * 全局栈已经错位，之后的撤销/重做会作用到错误的子系统。现在只有子系统真正执行成功才移动全局栈。 */
 async function globalUndo() {
   if (!guard()) return;
+  if (undoPolygonVertex()) return; // 3.36.0：正在画多边形时先退回顶点
   const type = S.history[S.history.length - 1];
   if (!type) { toast('没有可撤销的操作'); return; }
   let ok = false;
@@ -1186,7 +1206,7 @@ async function globalUndo() {
   else if (type === 'polygon') ok = await undoPolygonLocal(true);
   else if (type === 'brush') ok = (await action('undo_brush', true)) !== undefined;
   if (ok) { S.history.pop(); S.redoHistory.push(type); }
-  else if (type !== 'brush' || !engineStateUsable('undo_brush')) { S.history.pop(); } // 记录已失效，丢弃避免卡死
+  else if (type !== 'brush' || !S.brushOps.length || !engineStateUsable('undo_brush')) { S.history.pop(); } // 记录已失效，丢弃避免卡死
   updateUndoButtons();
 }
 async function globalRedo() {
@@ -1198,16 +1218,16 @@ async function globalRedo() {
   else if (type === 'polygon') ok = await redoPolygonLocal(true);
   else if (type === 'brush') ok = (await action('redo_brush', true)) !== undefined;
   if (ok) { S.redoHistory.pop(); S.history.push(type); }
-  else if (type !== 'brush' || !engineStateUsable('redo_brush')) { S.redoHistory.pop(); }
+  else if (type !== 'brush' || !S.brushRedo.length || !engineStateUsable('redo_brush')) { S.redoHistory.pop(); }
   updateUndoButtons();
 }
 /* 撤销/重做按钮根据可用记录自动启用/禁用（3.2.0 新增） */
 function updateUndoButtons() {
   const set = (id, on) => { const el = $(id); if (el) el.disabled = !on; };
   set('spawnUndo', S.spawnHistory.length > 0); set('spawnRedo', S.spawnRedo.length > 0);
-  set('undoGlobal', S.history.length > 0); set('redoGlobal', S.redoHistory.length > 0);
-  set('fabUndo', S.history.length > 0);
-  document.querySelectorAll('[data-act="undo_polygons"]').forEach(b => { b.disabled = !S.polyUndo.length; });
+  set('undoGlobal', S.history.length > 0 || !!S.drawingPolygon); set('redoGlobal', S.redoHistory.length > 0);
+  set('fabUndo', S.history.length > 0 || !!S.drawingPolygon);
+  document.querySelectorAll('[data-act="undo_polygons"]').forEach(b => { b.disabled = !S.polyUndo.length && !S.drawingPolygon; });
   document.querySelectorAll('[data-act="redo_polygons"]').forEach(b => { b.disabled = !S.polyRedo.length; });
 }
 
@@ -1265,24 +1285,52 @@ function removeSpawnIndex(idx) {
   setStatus(`已删除玩家 ${idx + 1}${moved ? '，其余槽位已按队伍规则整理' : ''}`);
   toast(`已删除玩家 ${idx + 1}${moved ? ' · 槽位已整理' : ''}`, 'info', 4200, spawnUndoAction());
 }
-function moveSpawn(idx, cell) {
+/* 3.36.0：镜像联动。对称地图上移动一个出生点时，按同一镜像关系把对应的玩家一起移动，避免拖一下就破坏对称。
+ * 返回 [{ i, to }]（不含自己）；地图不对称、找不到镜像玩家时为空数组。 */
+const LINK_FLIPS = { horizontal: ['h'], vertical: ['v'], both: ['h', 'v', 'b'], diagonal1: ['d1'], diagonal2: ['d2'] };
+function mirrorMates(idx, target, p = currentSpawns()) {
+  const mode = symmetryModeOf(), [rows, cols] = dims(), src = p[idx], out = [], used = new Set([idx]);
+  if (!mode || !src) return out;
+  for (const k of LINK_FLIPS[mode] || []) {
+    const img = RESOURCE_FLIPS[k](src[0], src[1], rows, cols);
+    let bj = -1, bd = SYM_TOL + 0.5;
+    p.forEach((q, j) => { if (used.has(j)) return; const d = dist2(q, img); if (d <= bd) { bd = d; bj = j; } });
+    if (bj < 0) continue;
+    used.add(bj); out.push({ i: bj, to: RESOURCE_FLIPS[k](target[0], target[1], rows, cols) });
+  }
+  return out;
+}
+const linkActive = shift => !!S.linkMirror !== !!shift; // 开关打开时按住 Shift 临时解除，关闭时按住 Shift 临时联动
+let nudgeMark = { rev: -1, at: 0, idx: -1 };
+function moveSpawn(idx, cell, { link = false, nudge = false } = {}) {
   const s = S.snapshot, p = currentSpawns();
   if (!s || idx < 0 || idx >= p.length || !guard()) return false;
   const target = [cell.row, cell.col];
   if (target[0] === p[idx][0] && target[1] === p[idx][1]) return true;
-  if (!spawnCellValid(s, target[0], target[1])) { toast('目标位置不合法：需要陆地、远离墙线与资源', 'warn'); return false; }
-  if (p.some((q, i) => i !== idx && dist2(q, target) < minManualGap())) { toast('目标位置离其他出生点太近', 'warn'); return false; }
-  pushSpawnHistory();
-  const oldKey = keyOf(p[idx]);
-  // 3.4.0：移动时锁定原队伍。旧版未手动指定队伍的点按地图左右半边推断队伍，拖过中轴后队伍悄悄改变，与槽位奇偶不一致
-  const keepTeam = S.teamOverrides.get(oldKey) || teamOf(p[idx], idx);
-  S.teamOverrides.delete(oldKey); S.teamOverrides.set(keyOf(target), keepTeam);
-  p[idx] = target;
-  setSpawns(p);
+  const moves = [{ i: idx, to: target }, ...(link ? mirrorMates(idx, target, p) : [])], next = p.map(q => [...q]);
+  for (const m of moves) next[m.i] = [m.to[0], m.to[1]];
+  for (const m of moves) {
+    const own = m.i === idx;
+    if (!spawnCellValid(s, m.to[0], m.to[1])) { toast(own ? '目标位置不合法：需要陆地、远离墙线与资源' : `镜像玩家 ${m.i + 1} 的对应位置不合法，已取消联动移动`, 'warn'); return false; }
+    if (next.some((q, i) => i !== m.i && dist2(q, m.to) < minManualGap())) { toast(own ? '目标位置离其他出生点太近' : `镜像玩家 ${m.i + 1} 的对应位置离其他出生点太近，已取消联动移动`, 'warn'); return false; }
+  }
+  const teams = p.map((q, i) => teamOf(q, i));
+  // 连续的方向键微调合并成一步撤销，避免把撤销栈塞满
+  const now = performance.now(), merge = nudge && nudgeMark.idx === idx && nudgeMark.rev === S.spawnRev && now - nudgeMark.at < 900;
+  if (!merge) pushSpawnHistory();
+  // 保持该玩家的队伍不变（队伍可能是按左右边推断的）
+  carryTeams(p, next, teams, s);
+  setSpawns(next);
+  if (nudge) { for (const m of moves) spawnPop.delete(keyOf(m.to)); nudgeMark = { rev: S.spawnRev, at: now, idx }; }
   S.selectedSpawn = idx;
   afterSpawnChange();
-  setStatus(`玩家 ${idx + 1} 已移动到 ${target[0] + 1}, ${target[1] + 1}（队伍 ${keepTeam} 保持不变）`);
+  setStatus(`玩家 ${idx + 1} 已移动到 ${target[0] + 1}, ${target[1] + 1}${moves.length > 1 ? `（镜像玩家 ${moves.slice(1).map(m => m.i + 1).join('、')} 已联动）` : isFFA() ? '' : `（队伍 ${teams[idx]} 保持不变）`}`);
   return true;
+}
+/** 3.36.0：方向键微调选中的出生点（1 格；按住 Shift 为 5 格） */
+function nudgeSpawn(dr, dc) {
+  const q = currentSpawns()[S.selectedSpawn]; if (!q) return false;
+  return moveSpawn(S.selectedSpawn, { row: q[0] + dr, col: q[1] + dc }, { link: linkActive(false), nudge: true });
 }
 /* 3.2.0：新增 allowPartial —— 大地图分步生成路径中，旧实现在出生点放不满时直接抛错，
  * 导致前面已完成的海岸线/高度/资源全部作废、整次生成失败；现在尽量放置并给出提示。 */
@@ -1306,7 +1354,7 @@ async function smartPlaceAll(wanted, { history = true, quiet = false, allowParti
 }
 
 /* ------------------------------------------------------------------ 公平度分析 */
-function spawnFairness(p = currentSpawns(), snap = S.snapshot) {
+function spawnFairness(p = currentSpawns(), snap = S.snapshot, fixedTeams = null) {
   const [rows, cols] = dimsOf(snap);
   if (p.length < 2 || !rows || !cols) return { score: 0, text: p.length ? '出生点不足，至少需要 2 个点' : '暂无出生点' };
   const ds = [];
@@ -1316,7 +1364,7 @@ function spawnFairness(p = currentSpawns(), snap = S.snapshot) {
   if (isFFA()) return ffaFairness(p, snap, rows, cols, min, edge);
   const target = Math.max(1, Math.min(rows, cols) * 0.16);
   const spacing = Math.min(1, min / target);
-  const teams = p.map((q, i) => snap === S.snapshot ? teamOf(q, i) : sideTeam(q, snap));
+  const teams = fixedTeams || p.map((q, i) => snap === S.snapshot ? teamOf(q, i) : sideTeam(q, snap));
   const nA = teams.filter(t => t === 'A').length, nB = teams.length - nA;
   const countBalance = Math.min(nA, nB) / Math.max(nA, nB, 1);
   const res = snap?.resource_positions || [];
@@ -1354,9 +1402,13 @@ function ffaFairness(p, snap, rows, cols, min, edge) {
 function animateNumber(el, to, suffix = '') {
   const from = Number(el.dataset.v || 0);
   el.dataset.v = to;
+  // 3.36.0 修复：同一数字连续变化时让上一段滚动立即失效；旧版在出生点清空后仍会把「—」盖回旧分数
+  const token = el._numToken = (el._numToken || 0) + 1;
   if (!Number.isFinite(to)) { el.textContent = '—'; return; }
+  if (from === to || reduceMotion()) { el.textContent = to + suffix; return; }
   const t0 = performance.now(), dur = 420;
   const tick = now => {
+    if (el._numToken !== token) return;
     const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
     el.textContent = Math.round(from + (to - from) * e) + suffix;
     if (k < 1) requestAnimationFrame(tick);
@@ -1373,7 +1425,7 @@ function renderFairness() {
     const cls = f.score >= 80 ? 'good' : f.score >= 60 ? 'warn' : 'bad';
     $('fairnessReport').innerHTML = `公平度 <strong class="${cls}">${f.score}/100</strong><br>${f.text}<br><span>建议：${f.score < 70 ? '点击「智能重新布置」，或手动拖动出生点拉开间距' : !f.ffa && f.nA !== f.nB ? '两队人数不等，可调整队伍分配' : '当前布局可用，可继续手动微调'}</span>`;
   } else {
-    $('fairnessSummary').textContent = '—'; $('fairnessSummary').dataset.v = 0;
+    animateNumber($('fairnessSummary'), NaN); $('fairnessSummary').dataset.v = 0;
     arc.style.strokeDasharray = '0 100';
     $('fairnessReport').textContent = S.snapshot ? f.text : '生成地图后可查看：出生点间距、边缘距离、资源距离、两队平衡度。';
   }
@@ -1588,7 +1640,10 @@ function applySpawnPolicy(s, action) {
   const lost = Math.min(target, base.length) - keep.length;
   const mirrorMode = s.meta?.mirroring || $('mirror').value;
   let positions = keep;
-  if (positions.length < target) positions = placeSpawns(s, target, mirrorMode, keep);
+  /* 3.36.0 修复：出生点与新地形 / 资源冲突时，旧版先剔除再把补位的点追加到末尾，后面所有玩家的编号都会前移、A/B 交替也被打乱
+   * （实测：挪动 2 个出生点，6 位玩家的编号跟着变）。现在按编号原位替换：优先就近找合法格，实在没有才用全图布点补，队伍一并带过去。 */
+  if (lost > 0 && action !== 'quick_generate') positions = rehomeSpawns(s, base.slice(0, target));
+  if (positions.length < target) positions = placeSpawns(s, target, mirrorMode, positions);
   /* 3.2.0 修复：「自动优化：开/关」按钮此前只切换文案，没有任何实际效果。
    * 现在：开启时额外跑一次 JS 最远点布局，与引擎布局比较公平度，取得分更高且数量不少于引擎的方案；
    * 关闭时完全保留引擎原始布局（不足时才由 JS 补齐）。 */
@@ -1606,7 +1661,75 @@ function applySpawnPolicy(s, action) {
   S.spawnAuthority = positions.map(p => [...p]);
   return { lost, short: target - positions.length, optimized };
 }
+/** 把 list 中不合法的出生点原位换到合法位置（编号与队伍不变）；找不到位置的编号才会被移除 */
+function rehomeSpawns(s, list) {
+  const [rows, cols] = dimsOf(s), teams = list.map((p, i) => teamOf(p, i)), sep = Math.max(3, Math.min(rows, cols) * 0.04);
+  const out = list.map(p => spawnCellValid(s, p[0], p[1]) ? [p[0], p[1]] : null);
+  const free = (r, c) => out.every(q => !q || dist2(q, [r, c]) >= sep);
+  list.forEach((p, i) => { if (!out[i]) out[i] = nearestValidCell(s, p[0], p[1], 14, (r, c) => spawnCellValid(s, r, c) && free(r, c)); });
+  if (out.some(q => !q)) {
+    const kept = out.filter(Boolean), extra = placeSpawns(s, list.length, s.meta?.mirroring || $('mirror').value, kept).slice(kept.length);
+    out.forEach((q, i) => { if (!q && extra.length) out[i] = extra.shift(); });
+  }
+  carryTeams(list, out, teams, s);
+  return out.filter(Boolean);
+}
 const FRESH_MAP_ACTIONS = new Set(['quick_generate', 'run_coastline', 'set_coastline_from_image']);
+/* ------------------------------------------------------------------ 3.36.0：重复「完成地图」时的旧墙体残留
+ * 引擎的 run_finalize 会把墙体 / 悬崖瓦片直接写回自己的 items 图层，下一次完成又从这份图层开始，只覆盖「现在有墙」的格子。
+ * 因此完成地图后再擦掉、撤销墙体或修改多边形，然后「重新生成并导出」，画布上墙没了，导出的 TMX 里旧墙瓦片却原样保留
+ * （实测：60 格长的墙清空后重新完成，186 个墙体瓦片一个不少）。引擎没有单独的「清掉墙体瓦片」接口，这里在重新完成之前检查墙体
+ * 状态是否变过，变过就清空 items 图层，再按画布上的资源点逐个放回（放不回去的说明已被新墙压住，会提示）。 */
+const BAKES_WALLS = new Set(['run_finalize', 'quick_generate']);
+const CLEARS_ITEMS = new Set(['run_coastline', 'set_coastline_from_image', 'run_height_ocean', 'place_resource_random', 'clear_resource', 'reset_state']);
+function wallStateSig(s = S.snapshot) {
+  const m = getMatrix('wall_matrix', s); let h = 2166136261, n = 0;
+  if (m?.data) for (let i = 0; i < m.data.length; i++) { const v = m.data[i]; if (v) { h = Math.imul(h ^ (i * 7 + v), 16777619); n++; } }
+  const gaps = S.polygons.map(p => `${p.id}:${p.vertices.length}:${(p.edgeGaps || []).map(Number).join('')}`).join(';'); // 切换缺口不改分层矩阵，但会改变坡道瓦片
+  return `${s?.meta?.hill_drawing_mode || 'brush'}|${n}|${h >>> 0}|${gaps}`;
+}
+/** 把一组点按引擎的镜像规则合并：整组都在列表里的只发一次 mirrored 请求（引擎每次调用都会回传整张快照，大地图上很贵） */
+function mirrorBatches(points, mode, rows, cols) {
+  const left = new Map(points.map(p => [keyOf(p), p])), out = [];
+  for (const p of points) {
+    if (!left.has(keyOf(p))) continue;
+    const orbit = new Map(engineMirrors(p[0], p[1], rows, cols, mode).map(q => [keyOf(q), q]));
+    // 靠近对称轴时镜像点彼此太近，引擎的镜像放置会丢掉后一个（资源 ≤ 3 格、出生点略大），这种组逐个放
+    const spread = [...orbit.values()].every((a, i, all) => all.every((b, j) => i === j || Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) > 8));
+    const whole = orbit.size > 1 && spread && [...orbit.keys()].every(k => left.has(k));
+    for (const k of whole ? orbit.keys() : [keyOf(p)]) left.delete(k);
+    out.push({ row: p[0], col: p[1], mirrored: whole });
+  }
+  return out;
+}
+/** 引擎里的资源点（不含 JS 侧补的近家资源点） */
+const engineResourcePoints = () => (S.snapshot?.resource_positions || []).filter(p => !S.nearResKeys.has(keyOf(p))).map(p => [p[0], p[1]]);
+/** 清空引擎的 items 图层并放回指定资源点；missing = 没能放回去的数量，last = 最后一次引擎返回。放回后每个点（含镜像）各自成组，可以单独删除 */
+async function rebuildEngineItems(points, label) {
+  const [rows, cols] = dims(), jobs = mirrorBatches(points, S.snapshot?.meta?.mirroring || 'none', rows, cols);
+  busy(true, label, '', 0);
+  let last = await Engine.call('clear_resource'), placed = 0;
+  for (let i = 0; i < jobs.length; i++) {
+    last = await Engine.call('place_resource_manual', jobs[i]);
+    placed += last?.placed?.length || 0;
+    busy(true, label, '', Math.round((i + 1) / jobs.length * 100));
+  }
+  S.randomResourceKeys = new Set();
+  return { missing: Math.max(0, points.length - placed), last };
+}
+/** 所有「生成 TMX」入口统一走这里 */
+async function finalizeOnEngine(label, opts = {}) {
+  if (!engineStateUsable('run_finalize')) throw new EngineError('engine-state', { cancelled: true });
+  let covered = 0;
+  if (S.bakedWalls && S.bakedWalls !== wallStateSig()) {
+    try { covered = (await rebuildEngineItems(engineResourcePoints(), '正在清除旧墙体瓦片…')).missing; }
+    catch (e) { busy(false); if (e.cancelled) { setStatus('操作已取消'); toast('操作已取消', 'info'); } else toast('清除旧墙体失败：' + e.message, 'error', 4200); throw e; }
+    S.bakedWalls = null;
+  }
+  const r = await run('run_finalize', { blueprintXml: await blueprint() }, label, opts);
+  if (covered) toast(`${covered} 个资源点被新画的墙体压住，已移除`, 'warn', 4800);
+  return r;
+}
 async function applyEngineResult(action, r, label) {
   if (!r) return;
   if (r.tmx_bytes?.length) { S.lastTmx = r.tmx_bytes; S.tmxDirty = false; S.unitsDirty = true; S.slotVerified = null; setExportEnabled(true); }
@@ -1620,8 +1743,13 @@ async function applyEngineResult(action, r, label) {
     try {
       const fin = await finalTerrainFromTmx(S.lastTmx);
       if (fin && applyFinalTerrain(s, fin)) {
+        /* 3.36.0 修复：分步 / 重新完成时，出生点以界面（JS 侧）为准。引擎里还留着最初一次生成的出生点，旧版体检的是那一份，
+         * 只要其中一个需要迁移，就会用引擎的旧列表覆盖用户增删、移动过的全部出生点。 */
+        const teams = action !== 'quick_generate' && S.spawnAuthority ? S.spawnAuthority.map((p, i) => teamOf(p, i)) : null;
+        if (teams) s.cc_positions = S.spawnAuthority.map(p => [p[0], p[1]]);
         const rep = await repairGroundPlacements(s, S.lastTmx);
         if (rep.tmx !== S.lastTmx) S.lastTmx = rep.tmx;
+        if (teams && rep.ccMap) carryTeams(rep.ccMap.map(m => m[0]), rep.ccMap.map(m => m[1]), teams, s);
         if (rep.movedCc || rep.droppedCc) S.spawnAuthority = (s.cc_positions || []).map(p => [...p]);
         const fixed = rep.movedCc + rep.droppedCc + rep.movedRes + rep.droppedRes;
         if (fixed) {
@@ -1639,6 +1767,8 @@ async function applyEngineResult(action, r, label) {
   S.nearResKeys = new Set();
   S.source = 'engine';
   S.snapshotEpoch = S.engineEpoch;
+  if (BAKES_WALLS.has(action)) S.bakedWalls = wallStateSig(s);
+  else if (CLEARS_ITEMS.has(action)) S.bakedWalls = null;
   const prev = S.snapshot;
   const res = applySpawnPolicy(s, action);
   if (res.lost > 0 && !FRESH_MAP_ACTIONS.has(action) && action !== 'quick_generate') toast(`${res.lost} 个出生点与新地形/资源冲突，已自动重新安置`, 'warn');
@@ -1717,6 +1847,7 @@ async function blueprint() {
 function resetEditorState() {
   S.polygons = []; S.drawingPolygon = null; S.selectedPolygonId = null; S.selectedEdgeIndex = null;
   S.polyUndo = []; S.polyRedo = []; S.polygonSeq = 1;
+  S.brushOps = []; S.brushRedo = []; S.bakedWalls = null;
   S.spawnAuthority = null; S.teamOverrides.clear(); S.selectedSpawn = -1;
   S.spawnHistory = []; S.spawnRedo = []; S.history = []; S.redoHistory = [];
   S.spawnRev++;
@@ -1739,6 +1870,7 @@ function captureEditorState() {
     snapshot: S.snapshot, lastTmx: S.lastTmx,
     polygons: S.polygons, drawingPolygon: S.drawingPolygon, selectedPolygonId: S.selectedPolygonId, selectedEdgeIndex: S.selectedEdgeIndex,
     polyUndo: S.polyUndo, polyRedo: S.polyRedo, polygonSeq: S.polygonSeq,
+    brushOps: S.brushOps, brushRedo: S.brushRedo, bakedWalls: S.bakedWalls,
     spawnAuthority: S.spawnAuthority, teamOverrides: new Map(S.teamOverrides), selectedSpawn: S.selectedSpawn,
     spawnHistory: S.spawnHistory, spawnRedo: S.spawnRedo, history: S.history, redoHistory: S.redoHistory,
     randomResourceKeys: new Set(S.randomResourceKeys), importedDepth: S.importedDepth, nearResKeys: S.nearResKeys, mapShape: S.mapShape,
@@ -1890,7 +2022,7 @@ async function generateNow() {
         await nextFrame();
         try { await smartPlaceAll(p.numPlayers, { history: false, quiet: true, allowPartial: true }); }
         catch (e) { toast(e.message, 'warn', 5000); }
-        await run('run_finalize', { blueprintXml: await blueprint() }, '正在完成地图并生成 TMX（大地图优化）…', { stage: '4/4' });
+        await finalizeOnEngine('正在完成地图并生成 TMX（大地图优化）…', { stage: '4/4' });
       } else {
         const bp = await blueprint();
         try {
@@ -1979,23 +2111,62 @@ async function action(a, fromGlobal = false) {
     }
     if (a === 'place_resource_random') {
       setStep(4);
+      await syncSpawnsToEngine();
       const r = await run(a, { mirroring: p.mirroring, numResources: p.numResources }, '正在随机布置资源点…');
       S.randomResourceKeys = new Set((r?.snapshot?.resource_positions || []).map(keyOf));
       return r;
     }
     if (a === 'run_finalize') return runFinalize();
-    if (a === 'undo_brush' && !fromGlobal) syncLocal('brush', 'undo');
-    if (a === 'redo_brush' && !fromGlobal) syncLocal('brush', 'redo');
-    if (a === 'undo_polygons') return undoPolygonLocal();
+    if (a === 'undo_brush') return stepBrush('undo', fromGlobal);
+    if (a === 'redo_brush') return stepBrush('redo', fromGlobal);
+    if (a === 'undo_polygons') return undoPolygonVertex() || undoPolygonLocal();
     if (a === 'redo_polygons') return redoPolygonLocal();
     if (a === 'clear_all_polygons') return clearPolygonsLocal();
+    if (a === 'clear_brush_walls' && engineStateUsable(a) && !activeStrokes().length) { toast('没有画笔墙体可清空'); return; }
     if (a === 'clear_resource' || a === 'clear_brush_walls') {
       const ok = await uiConfirm('确认清空', a === 'clear_resource' ? '将移除全部资源点。' : '将清空全部画笔墙体（可用撤销恢复）。', '清空', true);
       if (!ok) return;
     }
     const label = { undo_brush: '正在撤销画笔…', redo_brush: '正在重做画笔…', clear_brush_walls: '正在清空墙体…', undo_resource: '正在撤销资源点…', clear_resource: '正在清空资源点…' }[a] || '正在处理地图…';
-    return run(a, {}, label);
+    const r = await run(a, {}, label);
+    if (a === 'clear_brush_walls') pushBrushOp({ clear: true });
+    return r;
   });
+}
+/* 3.36.0 修复：「清空墙体」的确认框写着「可用撤销恢复」，但引擎清空时会把笔触历史一起删掉，撤销毫无反应，画好的墙全部丢失。
+ * 现在由界面侧保存每一步画笔操作（一笔或一次清空）；撤销清空 = 把清空前仍有效的笔触按顺序重新画一遍，之后仍可继续逐笔撤销。 */
+function pushBrushOp(op) { S.brushOps.push(op); S.brushRedo = []; pushGlobal('brush'); }
+function activeStrokes(ops = S.brushOps) { const from = ops.map(o => !!o.clear).lastIndexOf(true) + 1; return ops.slice(from).map(o => o.stroke).filter(Boolean); }
+async function stepBrush(dir, fromGlobal) {
+  const undo = dir === 'undo', from = undo ? S.brushOps : S.brushRedo, to = undo ? S.brushRedo : S.brushOps;
+  if (!engineStateUsable('undo_brush')) return undefined;
+  if (!from.length) { toast(undo ? '没有可撤销的画笔操作' : '没有可重做的画笔操作'); return undefined; }
+  const op = from[from.length - 1], label = undo ? '正在撤销画笔…' : '正在重做画笔…';
+  let r;
+  if (op.stroke) r = undo ? await run('undo_brush', {}, label) : await run('draw_brush_walls', op.stroke, label);
+  else if (!undo) r = await run('clear_brush_walls', {}, label);
+  else {
+    const strokes = activeStrokes(from.slice(0, -1));
+    for (let i = 0; i < strokes.length - 1; i++) { busy(true, label, `${i + 1}/${strokes.length}`, Math.round(i / strokes.length * 100)); await Engine.call('draw_brush_walls', strokes[i]); }
+    r = await run('draw_brush_walls', strokes[strokes.length - 1], label, { done: '已恢复清空前的墙体' });
+  }
+  from.pop(); to.push(op);
+  if (!fromGlobal) syncLocal('brush', dir);
+  return r;
+}
+/* 3.36.0 修复：分步编辑里出生点由界面侧放置，引擎并不知道它们的位置，随机资源会落到出生点上，随后出生点被迫搬家
+ * （10 个出生点 + 12 个资源点，约每 10 次出现 1 次）。放资源前先把出生点告诉引擎，引擎会自动保持 4 格以上的距离。
+ * 每次调用都会回传整张快照，地图或人数太多时跳过，仍由 applySpawnPolicy 原位换到附近的合法格。 */
+async function syncSpawnsToEngine() {
+  const sp = currentSpawns(), [rows, cols] = dims();
+  if (!sp.length || sp.length > ENGINE_MAX_CC || sp.length * rows * cols > 1.7e6 || !engineStateUsable('place_resource_random')) return false;
+  const jobs = mirrorBatches(sp, S.snapshot?.meta?.mirroring || 'none', rows, cols);
+  busy(true, '正在随机布置资源点…');
+  try {
+    await Engine.call('clear_cc');
+    for (const j of jobs) await Engine.call('place_cc_manual', j);
+    return true;
+  } catch (e) { busy(false); throw e; }
 }
 async function runFinalize() {
   if (!S.snapshot || S.source !== 'engine') { toast('请先生成高度与海洋', 'warn'); return; }
@@ -2006,7 +2177,7 @@ async function runFinalize() {
     try { const got = await smartPlaceAll(n, { quiet: true, allowPartial: true }); toast(`未放置出生点，已自动智能布置 ${got.length} 个`, 'info'); }
     catch (e) { toast(e.message, 'warn', 4200); }
   }
-  const r = await run('run_finalize', { blueprintXml: await blueprint() }, '正在完成地图并生成 TMX…', { done: '地图已完成，TMX 已生成' });
+  const r = await finalizeOnEngine('正在完成地图并生成 TMX…', { done: '地图已完成，TMX 已生成' });
   toast('TMX 已生成，可以导出了', 'success');
   return r;
 }
@@ -2070,6 +2241,24 @@ async function clearPolygonsLocal() {
   pushPolyUndo(); S.polygons = []; S.drawingPolygon = null; S.selectedPolygonId = null; S.selectedEdgeIndex = null;
   await applyPolygons(); updatePolygonInfo(); scheduleRender();
 }
+/** 3.36.0：闭合正在绘制的多边形（点起点或按 Enter） */
+function closeDrawingPolygon() {
+  const dp = S.drawingPolygon; if (!dp) return false;
+  if (dp.vertices.length < 3) { toast('至少需要 3 个顶点才能闭合', 'info'); return false; }
+  dp.closed = true; dp.edgeGaps = new Array(dp.vertices.length).fill(false);
+  pushPolyUndo(); S.polygons.push(dp); S.selectedPolygonId = dp.id; S.drawingPolygon = null;
+  applyPolygons(); toast('多边形已闭合', 'success');
+  updatePolygonInfo(); scheduleRender();
+  return true;
+}
+/** 3.36.0：绘制途中退回一个顶点（Backspace / Ctrl+Z / 撤销按钮）；旧版点错一下只能取消重画 */
+function undoPolygonVertex() {
+  const dp = S.drawingPolygon; if (!dp) return false;
+  dp.vertices.pop();
+  if (!dp.vertices.length) S.drawingPolygon = null;
+  updatePolygonInfo(); scheduleRender();
+  return true;
+}
 function polygonClickAt(p) {
   if (!S.drawingPolygon) {
     if (S.polygons.length) { selectPolygon(p); if (S.selectedPolygonId !== null) return; }
@@ -2080,11 +2269,8 @@ function polygonClickAt(p) {
   const dp = S.drawingPolygon, first = dp.vertices[0];
   const tol = Math.max(1, Math.ceil(10 / S.view.zoom));
   const close = Math.abs(first[0] - p.row) <= tol && Math.abs(first[1] - p.col) <= tol && dp.vertices.length >= 3;
-  if (close) {
-    dp.closed = true; dp.edgeGaps = new Array(dp.vertices.length).fill(false);
-    pushPolyUndo(); S.polygons.push(dp); S.selectedPolygonId = dp.id; S.drawingPolygon = null;
-    applyPolygons(); toast('多边形已闭合', 'success');
-  } else {
+  if (close) closeDrawingPolygon();
+  else {
     const last = dp.vertices[dp.vertices.length - 1];
     if (last[0] !== p.row || last[1] !== p.col) dp.vertices.push([p.row, p.col]);
   }
@@ -2114,7 +2300,8 @@ function updatePolygonInfo() {
   const p = S.polygons.find(x => x.id === S.selectedPolygonId);
   $('polygonInfo').textContent = p
     ? `已选中：多边形 ${p.id} · ${p.vertices.length} 个顶点${S.selectedEdgeIndex !== null ? ' · 边 ' + (S.selectedEdgeIndex + 1) : ''}`
-    : `当前多边形：${S.polygons.length} 个 · ${S.drawingPolygon ? `正在绘制 ${S.drawingPolygon.vertices.length} 点（点击起点闭合）` : '暂无选中'}`;
+    : `当前多边形：${S.polygons.length} 个 · ${S.drawingPolygon ? `正在绘制 ${S.drawingPolygon.vertices.length} 点（点起点或按 Enter 闭合，Backspace 退回一点）` : '暂无选中'}`;
+  updateUndoButtons();
 }
 async function toggleGap() {
   if (S.selectedPolygonId == null || S.selectedEdgeIndex == null) { toast('请先点击多边形的边进行选择'); return; }
@@ -2289,11 +2476,14 @@ function fitView(animate = false) {
   const z = clamp(Math.min(aw / cols, ah / rows), 0.05, 40);
   const x = ins.left + (aw - cols * z) / 2, y = ins.top + (ah - rows * z) / 2;
   S.view.fitted = true;
-  if (animate) animateViewTo(x, y, z); else { S.view.zoom = z; S.view.x = x; S.view.y = y; scheduleRender(); }
+  if (animate) animateViewTo(x, y, z); else { stopViewAnim(); S.view.zoom = z; S.view.x = x; S.view.y = y; scheduleRender(); }
 }
 let viewAnim = null;
+/** 3.36.0 修复：用户开始拖动 / 滚轮 / 双指 / 点小地图时立即停掉正在播放的视图动画；旧版动画会继续写视图，把用户的操作盖掉 */
+function stopViewAnim() { if (viewAnim) { cancelAnimationFrame(viewAnim); viewAnim = null; } }
 function animateViewTo(x, y, zoom, dur = 280) {
-  cancelAnimationFrame(viewAnim);
+  stopViewAnim();
+  if (reduceMotion()) { S.view.zoom = zoom; S.view.x = x; S.view.y = y; scheduleRender(); return; }
   const from = { ...S.view }, t0 = performance.now();
   const tick = now => {
     const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
@@ -2312,7 +2502,7 @@ function zoomAt(factor, mx, my, animate = true) {
   const ux = (mx - S.view.x) / old, uy = (my - S.view.y) / old;
   S.view.fitted = false;
   if (animate) animateViewTo(mx - ux * next, my - uy * next, next, 160);
-  else { S.view.zoom = next; S.view.x = mx - ux * next; S.view.y = my - uy * next; scheduleRender(); }
+  else { stopViewAnim(); S.view.zoom = next; S.view.x = mx - ux * next; S.view.y = my - uy * next; scheduleRender(); }
 }
 function cellFromPoint(clientX, clientY) {
   const r = $('map').getBoundingClientRect(), [rows, cols] = dims();
@@ -2346,7 +2536,7 @@ function drawFrame(ctx, rows, cols) {
   ctx.restore();
 }
 function drawResources(ctx, positions, now = performance.now()) {
-  const z = S.view.zoom, s0 = clamp(z * 1.3, 3, 9);
+  const z = S.view.zoom, hollow = tileScene.shown && z >= 7, s0 = hollow ? z * 2.2 : clamp(z * 1.3, 3, 9); // 3.36.0：实景放大后改成空心菱形框，露出资源池贴图
   ctx.save();
   ctx.lineWidth = 1.4; ctx.strokeStyle = 'rgba(6,40,26,.85)';
   let animating = false;
@@ -2364,6 +2554,7 @@ function drawResources(ctx, positions, now = performance.now()) {
     ctx.globalAlpha = alpha;
     ctx.fillStyle = isNear ? '#7cf0c0' : '#55e6a5';
     ctx.beginPath(); ctx.moveTo(x, y - s + dy); ctx.lineTo(x + s, y + dy); ctx.lineTo(x, y + s + dy); ctx.lineTo(x - s, y + dy); ctx.closePath();
+    if (hollow) { ctx.save(); ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 2; ctx.stroke(); ctx.restore(); continue; }
     ctx.fill(); ctx.stroke();
     if (isNear && z > 1.4) { // 近家资源点加一圈细描边，和引擎随机放置的区分开（纯视觉提示，不影响导出）
       ctx.save(); ctx.globalAlpha = alpha * 0.85; ctx.strokeStyle = 'rgba(55,211,155,.9)'; ctx.lineWidth = 1;
@@ -2430,6 +2621,13 @@ function drawSpawns(ctx, now) {
       ctx.beginPath(); ctx.arc(x, y, R + 4 + t * 12, 0, Math.PI * 2);
       ctx.strokeStyle = `rgba(255,212,92,${0.75 * (1 - t)})`; ctx.lineWidth = 2.5; ctx.stroke();
     }
+    if (tileScene.shown && S.view.zoom >= 12) { // 3.36.0：实景放大后改为描边圈 + 编号角标，露出指挥中心图标
+      const rr = S.view.zoom * 1.05, bx = x + rr * 0.78, by = y - rr * 0.78;
+      ctx.beginPath(); ctx.arc(x, y, rr, 0, Math.PI * 2); ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,.45)'; ctx.stroke(); ctx.lineWidth = 2.2; ctx.strokeStyle = teamColor(team); ctx.stroke();
+      ctx.beginPath(); ctx.arc(bx, by, 9, 0, Math.PI * 2); ctx.fillStyle = '#f2b829'; ctx.fill(); ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.fillStyle = '#3a2600'; ctx.fillText(String(i + 1), bx, by + 0.5);
+      return;
+    }
     ctx.beginPath(); ctx.arc(x, y + 1.5, R, 0, Math.PI * 2); ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.fill();
     ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2);
     const g = ctx.createRadialGradient(x - R * 0.35, y - R * 0.4, 1, x, y, R);
@@ -2443,7 +2641,7 @@ function drawSpawns(ctx, now) {
     const rt = S.layers.routes ? routeCache?.routes?.find(r => r.i === sel) : null;
     const [x, y] = toScreen(...p[sel]), label = `玩家 ${sel + 1} · team ${sel} · ${teamLabel(teamOf(p[sel], sel))}${rt ? ` · 接敌 ${Math.round(rt.d)} 格` : ''}`;
     ctx.font = '600 11px system-ui,sans-serif';
-    const w = ctx.measureText(label).width + 14, h = 20, bx = x - w / 2, by = y - R0 - h - 8;
+    const w = ctx.measureText(label).width + 14, h = 20, bx = x - w / 2, by = y - (tileScene.shown && S.view.zoom >= 12 ? S.view.zoom * 1.05 + 6 : R0) - h - 8;
     ctx.fillStyle = 'rgba(10,16,28,.86)'; ctx.strokeStyle = teamColor(teamOf(p[sel], sel)); ctx.lineWidth = 1.2;
     ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(bx, by, w, h, 6); else ctx.rect(bx, by, w, h); ctx.fill(); ctx.stroke();
     ctx.fillStyle = '#fff'; ctx.textBaseline = 'middle'; ctx.fillText(label, x, by + h / 2 + 0.5);
@@ -2453,16 +2651,22 @@ function drawSpawns(ctx, now) {
 }
 function drawDragGhost(ctx) {
   if (drag?.type !== 'spawn' || !drag.target || drag.cancelled) return;
-  const R = spawnRadius(), [x, y] = toScreen(drag.target.row, drag.target.col);
-  const ok = spawnCellValid(S.snapshot, drag.target.row, drag.target.col);
-  const sp = currentSpawns(); if (!sp[drag.index]) return; const [ox, oy] = toScreen(...sp[drag.index]);
+  const sp = currentSpawns(), src = sp[drag.index]; if (!src) return;
+  const R = spawnRadius(), to = [drag.target.row, drag.target.col];
+  // 3.36.0：联动时同时预览镜像玩家的去向；任一处不合法则全部标红（松手也不会移动）
+  const list = [{ i: drag.index, to }, ...(drag.link ? mirrorMates(drag.index, to, sp) : [])];
+  const ok = list.every(m => spawnCellValid(S.snapshot, m.to[0], m.to[1]));
   ctx.save();
-  ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]);
-  ctx.globalAlpha = 0.9;
-  ctx.beginPath(); ctx.arc(x, y, R + 2, 0, Math.PI * 2);
-  ctx.fillStyle = ok ? 'rgba(255,212,92,.9)' : 'rgba(255,90,90,.85)'; ctx.fill();
-  ctx.lineWidth = 2; ctx.strokeStyle = ok ? '#fff' : '#ffd0d0'; ctx.stroke();
+  list.forEach((m, k) => {
+    const [ox, oy] = toScreen(...sp[m.i]), [x, y] = toScreen(...m.to);
+    ctx.globalAlpha = k ? 0.75 : 1;
+    ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.globalAlpha = k ? 0.65 : 0.9;
+    ctx.beginPath(); ctx.arc(x, y, k ? R : R + 2, 0, Math.PI * 2);
+    ctx.fillStyle = ok ? 'rgba(255,212,92,.9)' : 'rgba(255,90,90,.85)'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = ok ? '#fff' : '#ffd0d0'; ctx.stroke();
+  });
   ctx.restore();
 }
 /* 与 Rust get_mirrored_positions 完全一致的镜像（画笔按地图对称方式自动镜像） */
@@ -2546,6 +2750,126 @@ function drawGrid(ctx, rows, cols) {
   for (let rr = r0; rr <= r1; rr++) { const y = Math.round(S.view.y + rr * z) + 0.5; ctx.moveTo(S.view.x + c0 * z, y); ctx.lineTo(S.view.x + c1 * z, y); }
   ctx.stroke(); ctx.restore();
 }
+/* ------------------------------------------------------------------ 3.36.0：实景贴图
+ * 用 TMX 自带的贴图把画布画成游戏里的样子（渲染器见 tile-view.js）。画的是 S.lastTmx，也就是导出时写出去的那一份：
+ *   · 地形 / 墙体 / 资源在生成 TMX 之后又被改过（tmxDirty），或分步编辑还没走到「完成地图」时，TMX 与画布不是同一张图，自动退回色块；
+ *   · 出生点图标按界面上的实时位置画，不等 TMX 写回；
+ *   · 场景与快照绑定（snap），换地图的瞬间不会把旧贴图盖到新地形上。 */
+const tileScene = { scene: null, tmx: null, snap: 0, job: null, failed: null, revealAt: 0, shown: false, units: [], picture: null };
+const tilesUsable = () => !!S.snapshot && !!S.lastTmx && !S.tmxDirty && !mapUnfinished();
+const tilesCurrent = () => !!tileScene.scene && tileScene.snap === snapId(S.snapshot);
+async function readTileLayers(tmx) {
+  const xml = new TextDecoder().decode(tmx), head = tmxHeadXml(xml);
+  const G = await readLayerByName(xml, 'Ground'); if (!G) throw new Error('找不到 Ground 图层');
+  const I = await readLayerByName(xml, 'Items'), U = await readLayerByName(xml, 'Units'), cc = buildCcMap(head), units = [];
+  // 指挥中心按实时出生点画，这里只收建造者等其他单位
+  if (U) for (let i = 0; i < U.cells.length; i++) { const g = U.cells[i] & 0x1fffffff; if (g && !cc.isCc(g)) units.push([(i / G.cols) | 0, i % G.cols, U.cells[i]]); }
+  return { rows: G.rows, cols: G.cols, ground: G.cells, items: I?.cells || null, units, tilesets: await TileView.loadTilesets(head) };
+}
+/** 让场景跟上 S.lastTmx；同一时刻只跑一个任务。返回场景是否可用 */
+async function ensureTiles() {
+  for (let i = 0; i < 4 && tilesUsable(); i++) {
+    if (tilesCurrent() && tileScene.tmx === S.lastTmx) return true;
+    if (tileScene.failed === S.lastTmx) return false;
+    if (tileScene.job) { await tileScene.job; continue; }
+    const tmx = S.lastTmx, snap = S.snapshot;
+    tileScene.job = (async () => {
+      try {
+        const o = await readTileLayers(tmx), [rows, cols] = dimsOf(snap);
+        if (S.snapshot !== snap) return;
+        if (o.rows !== rows || o.cols !== cols) throw new Error('贴图尺寸与地图不一致');
+        if (tilesCurrent()) tileScene.scene.update(o);
+        else {
+          const scene = TileView.create(o);
+          if (scene.coverage() < 0.5) throw new Error('这份 TMX 没有内嵌贴图');
+          tileScene.scene?.clear(); tileScene.scene = scene; tileScene.revealAt = 0;
+        }
+        tileScene.tmx = tmx; tileScene.snap = snapId(snap); tileScene.picture = null;
+      } catch (e) {
+        tileScene.failed = tmx; console.warn('实景贴图不可用', e);
+        if (S.layers.tiles) toast(`无法显示实景：${e.message}，已改用色块地形`, 'warn', 4200);
+      }
+    })();
+    try { await tileScene.job; } finally { tileScene.job = null; }
+  }
+  return tilesCurrent() && tileScene.tmx === S.lastTmx;
+}
+/** 实景的显现进度：从画布中央向外擦亮；新地图与刚打开图层时各播放一次 */
+const TILE_REVEAL_MS = 820;
+function tileReveal(now) {
+  if (!tilesUsable()) return 0;
+  if (!tilesCurrent() || tileScene.tmx !== S.lastTmx) { if (!tileScene.job && tileScene.failed !== S.lastTmx) ensureTiles().then(scheduleRender); if (!tilesCurrent()) return 0; }
+  if (!tileScene.revealAt) tileScene.revealAt = S.animate && !reduceMotion() ? now : -1;
+  return tileScene.revealAt < 0 ? 1 : clamp((now - tileScene.revealAt) / TILE_REVEAL_MS, 0.001, 1);
+}
+function drawTiles(ctx, rect, dpr, rows, cols, k) {
+  const v = S.view, z = v.zoom, scene = tileScene.scene;
+  let cx = 0, cy = 0, R = 0;
+  if (k < 1) {
+    const x0 = Math.max(0, v.x), y0 = Math.max(0, v.y), x1 = Math.min(rect.width, v.x + cols * z), y1 = Math.min(rect.height, v.y + rows * z);
+    cx = (x0 + x1) / 2; cy = (y0 + y1) / 2; R = Math.hypot(x1 - x0, y1 - y0) / 2 * (1 - Math.pow(1 - k, 2.4));
+    ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, Math.max(0, R), 0, Math.PI * 2); ctx.clip();
+  }
+  const pending = scene.draw(ctx, v, rect.width, rect.height, dpr);
+  if (z >= 5) {
+    if (!S.unitsDirty) for (const [r, c, g] of scene.units) scene.drawTile(ctx, g, v.x + c * z, v.y + r * z, z);
+    const cc = ccMapFor(); currentSpawns().forEach(([r, c], i) => { const g = i < cc.capacity ? cc.gidForTeam(i) : 0; if (g) scene.drawTile(ctx, g, v.x + c * z, v.y + r * z, z); });
+  }
+  if (k < 1) {
+    ctx.restore();
+    // 擦亮边缘：一圈亮线随半径变淡，只画在地图范围内
+    ctx.save(); ctx.beginPath(); ctx.rect(v.x, v.y, cols * z, rows * z); ctx.clip();
+    ctx.globalAlpha = 1 - k; ctx.lineWidth = 14; ctx.strokeStyle = 'rgba(255,212,92,.35)'; ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 2.5; ctx.strokeStyle = '#fff3c4'; ctx.stroke(); ctx.restore();
+  }
+  return pending || k < 1;
+}
+/** 小地图 / 海报用的缩小版实景；不可用时返回 null */
+function tilePicture() { return tilesCurrent() && tilesUsable() ? tileScene.picture || tileScene.scene.baseCanvas() : null; }
+async function prepareTilePicture() {
+  if (!(await ensureTiles()) || tileScene.picture) return;
+  const s = tileScene.scene, tmx = tileScene.tmx, T = Math.max(s.rows, s.cols) <= 300 ? 4 : 1, cv = await s.full(T);
+  if (tileScene.tmx === tmx) tileScene.picture = cv;
+}
+function setTilesLayer(on, { quiet = false } = {}) {
+  S.layers.tiles = !!on; tileScene.revealAt = 0; if (!on) tileScene.shown = false;
+  for (const id of ['layerTiles', 'tilesBtn']) $(id)?.classList.toggle('active', S.layers.tiles);
+  $('tilesBtn')?.setAttribute('aria-pressed', String(S.layers.tiles)); syncLayerAria('layerTiles');
+  $('mapPanel')?.classList.toggle('tiles-on', S.layers.tiles);
+  if (on && !S.layers.terrain) $('layerTerrain').click();
+  if (!quiet) {
+    if (on && S.snapshot && !tilesUsable()) toast(S.tmxDirty ? '地图在生成 TMX 之后又改过，点「完成地图并生成 TMX」后显示实景' : '完成地图并生成 TMX 后即可显示实景', 'info', 4200);
+    else setStatus(on ? '实景贴图：与游戏内看到的地形、悬崖、资源一致' : '已切回色块地形');
+    try { localStorage.setItem('tmx_tiles_seen', '1'); } catch { }
+    $('tilesBtn')?.classList.remove('is-new');
+  }
+  queuePrefs(); scheduleRender();
+}
+/** 导出整张实景大图（最长边不超过 4096，每格最多 20 像素） */
+async function exportTilesImage() {
+  if (!S.snapshot) { toast('请先生成或导入地图', 'warn'); return; }
+  await locked(async () => {
+    if (!(await prepareTmxForExport())) return;
+    try {
+      busy(true, '正在渲染实景大图…', '', 0, { cancellable: false });
+      if (!(await ensureTiles())) { toast('这份 TMX 没有内嵌贴图，无法导出实景图', 'warn', 4200); return; }
+      const s = tileScene.scene, T = clamp(Math.floor(4096 / Math.max(s.rows, s.cols)), 1, 20);
+      const cv = await s.full(T, k => busy(true, '正在渲染实景大图…', '', Math.round(k * 90), { cancellable: false })), ctx = cv.getContext('2d');
+      if (T >= 4) {
+        for (const [r, c, g] of s.units) s.drawTile(ctx, g, c * T, r * T, T);
+        const cc = ccMapFor(); currentSpawns().forEach(([r, c], i) => { const g = i < cc.capacity ? cc.gidForTeam(i) : 0; if (g) s.drawTile(ctx, g, c * T, r * T, T); });
+      }
+      busy(true, '正在渲染实景大图…', '编码 PNG', 95, { cancellable: false });
+      const blob = await canvasToPng(cv); if (!blob) throw new Error('无法编码 PNG');
+      const w = cv.width, h = cv.height; cv.width = cv.height = 0;
+      beginShareBatch();
+      const name = `${exportBaseName()}_tiles.png`, r = await saveFile(new Uint8Array(await blob.arrayBuffer()), name, 'image/png');
+      if (r.desktop) window.DesktopBridge.savedToast(r, `实景大图已保存：${r.name}`);
+      else toast(r.pending ? '等待存储权限授予后自动保存' : `实景大图已保存：${r.name || name}（${w}×${h}）`, 'success', 4200, r.pending ? {} : shareAction());
+    } catch (e) { toast('导出实景大图失败：' + e.message, 'error', 4200); }
+    finally { busy(false); }
+  });
+}
 let pulseLoop = 0;
 function renderMap() {
   const c = $('map'), [rect, dpr] = fitCanvas(), ctx = c.getContext('2d');
@@ -2556,8 +2880,13 @@ function renderMap() {
     const [rows, cols] = dims();
     drawFrame(ctx, rows, cols);
     const fadeK = S.fadeStart ? clamp((now - S.fadeStart) / 380, 0, 1) : 1;
-    if (S.layers.terrain) drawImageLayer(ctx, baseCanvasFor(terrainMatrix() || getMatrix('id_matrix')), rows, cols, fadeK);
-    if (S.layers.walls) drawImageLayer(ctx, wallLayerFor(), rows, cols, fadeK);
+    const real = S.layers.terrain && S.layers.tiles ? tileReveal(now) : 0; // 0 = 不可用；0~1 = 正在显现；1 = 完全显示
+    if (real < 1) {
+      if (S.layers.terrain) drawImageLayer(ctx, baseCanvasFor(terrainMatrix() || getMatrix('id_matrix')), rows, cols, fadeK);
+      if (S.layers.walls) drawImageLayer(ctx, wallLayerFor(), rows, cols, fadeK);
+    }
+    const tilesPending = real > 0 && drawTiles(ctx, rect, dpr, rows, cols, real);
+    tileScene.shown = real >= 1;
     let terrAnim = false;
     if (S.layers.territory) terrAnim = drawTerritory(ctx, rows, cols, fadeK);   // 3.6.0 领地图层
     if (S.layers.routes) drawRoutes(ctx, now);                                  // 3.7.0 接敌路线
@@ -2576,7 +2905,7 @@ function renderMap() {
     drawMeasure(ctx);
     drawProfileCursor(ctx); // 3.15.0：地形剖面光标
     drawLoupe(); // 3.17.0：触屏放大镜（复制本帧画面，必须在所有图层画完之后）
-    if (fadeK < 1 || popping || terrAnim || resAnimating || symAnim) scheduleRender(); else if (fadeK >= 1) S.fadeStart = 0;
+    if (fadeK < 1 || popping || terrAnim || resAnimating || symAnim || tilesPending) scheduleRender(); else if (fadeK >= 1) S.fadeStart = 0;
     // 3.2.0：选中光环的循环重绘在页面不可见（App 切到后台）时暂停，避免持续耗电
     const routesAnim = S.layers.routes && S.animate && routeCache?.routes?.length;
     if (((S.selectedSpawn >= 0 && S.layers.spawns) || routesAnim || nearRingShown || spotsPulse) && !document.hidden) { clearTimeout(pulseLoop); pulseLoop = setTimeout(scheduleRender, routesAnim && S.selectedSpawn < 0 ? 66 : 50); }
@@ -2635,7 +2964,7 @@ function renderMinimap() {
   ctx.clearRect(0, 0, 256, 256);
   const { rows, cols, s, ox, oy } = minimapGeom(); if (!rows || !cols) return;
   ctx.imageSmoothingEnabled = false;
-  const base = baseCanvasFor(terrainMatrix() || getMatrix('id_matrix'));
+  const base = tileScene.shown ? tileScene.scene.baseCanvas() : baseCanvasFor(terrainMatrix() || getMatrix('id_matrix'));
   if (base && S.layers.terrain) ctx.drawImage(base, ox, oy, cols * s, rows * s);
   else { ctx.fillStyle = '#16263e'; ctx.fillRect(ox, oy, cols * s, rows * s); }
   if (S.layers.resources) { ctx.fillStyle = '#55e6a5'; for (const [r, c] of S.snapshot?.resource_positions || []) ctx.fillRect(ox + c * s - 1.5, oy + r * s - 1.5, 3, 3); }
@@ -2657,6 +2986,7 @@ function minimapNavigate(e) {
   const cx = (e.clientX - r.left) * (256 / r.width), cy = (e.clientY - r.top) * (256 / r.height);
   const col = clamp((cx - ox) / s, 0, cols), row = clamp((cy - oy) / s, 0, rows);
   const mr = $('map');
+  stopViewAnim();
   S.view.x = mr.clientWidth / 2 - col * S.view.zoom;
   S.view.y = mr.clientHeight / 2 - row * S.view.zoom;
   S.view.fitted = false;
@@ -2694,7 +3024,7 @@ function setStep(i, scroll = true) {
 const TOOL_TIPS = {
   pan: '<b>拖动</b>平移 · <b>双指/滚轮</b>缩放 · <b>点出生点</b>选中 · <b>拖出生点</b>移动 · <b>右键/长按</b>删除',
   brush: '<b>拖动</b>绘制墙体 · <b>双指</b>平移缩放 · <b>中键</b>平移 · 画笔大小在侧栏调整',
-  polygon: '<b>点击</b>添加顶点 · <b>点起点</b>闭合 · <b>点边</b>选择 · <b>Esc</b>取消绘制',
+  polygon: '<b>点击</b>添加顶点 · <b>点起点 / Enter</b>闭合 · <b>Backspace</b>退回一点 · <b>点边</b>选择 · <b>Esc</b>取消',
   cc: '<b>点击</b>放置出生点（自动镜像） · <b>拖动</b>出生点移动 · <b>右键/长按</b>删除',
   resource: '<b>点击</b>放置资源点（自动镜像） · <b>右键/长按</b>删除附近资源'
 };
@@ -2904,8 +3234,23 @@ async function removeResourceAt(cell) {
   if (nearJs.length) { await locked(() => removeNearSpawnResourceAt(nearJs[0])); return; }
   if (!engineStateUsable('remove_resource_manual')) return;
   if (near.some(q => S.randomResourceKeys.has(keyOf(q))) && S.randomResourceKeys.size > 1) {
-    const ok = await uiConfirm('删除随机资源点', `随机生成的资源点在引擎中属于同一组，删除将同时移除全部 <b>${S.randomResourceKeys.size}</b> 个随机资源点。是否继续？`, '全部删除', true);
-    if (!ok) return;
+    /* 3.36.0：引擎把一次随机布置的资源点当成一组，只能整组删除。这里改为清空后把其余的点放回去，于是可以只删一个（连同镜像点）；
+     * 放回后每个点（含镜像）各自成组，之后再删就不必再问。 */
+    const [rows, cols] = dims(), hit = near.reduce((a, b) => dist2(b, [cell.row, cell.col]) < dist2(a, [cell.row, cell.col]) ? b : a);
+    const orbit = new Set(engineMirrors(hit[0], hit[1], rows, cols, S.snapshot.meta?.mirroring).map(keyOf)), all = engineResourcePoints(), n = all.filter(q => orbit.has(keyOf(q))).length;
+    const k = await uiChoice('删除随机资源点', `要删除点中的这个资源点${n > 1 ? `（连同镜像位置共 <b>${n}</b> 个）` : ''}，还是删除全部 <b>${S.randomResourceKeys.size}</b> 个随机资源点？`,
+      [{ key: 'cancel', label: '取消' }, { key: 'all', label: '全部删除', danger: true }, { key: 'one', label: n > 1 ? `只删这 ${n} 个` : '只删这一个', primary: true }], { tone: 'info' });
+    if (k !== 'one' && k !== 'all') return;
+    if (k === 'one') {
+      await locked(async () => {
+        try {
+          const res = await rebuildEngineItems(all.filter(q => !orbit.has(keyOf(q))), '正在删除资源点…');
+          await applyEngineResult('remove_resource_manual', res.last, '');
+          S.bakedWalls = null; queueAutoSave(); setStatus(`已删除 ${n} 个资源点`);
+        } finally { busy(false); }
+      });
+      return;
+    }
   }
   await locked(async () => {
     try {
@@ -2917,6 +3262,9 @@ async function removeResourceAt(cell) {
 }
 async function placeResourceAt(cell) {
   if (!guard() || !engineStateUsable('place_resource_manual')) return;
+  // 3.36.0：引擎不知道界面侧的出生点，先在这里按同一规则检查（含镜像点），否则出生点会被资源点挤走
+  const [rows, cols] = dims(), sp = currentSpawns();
+  if (engineMirrors(cell.row, cell.col, rows, cols, $('mirror').value).some(([r, c]) => sp.some(q => Math.max(Math.abs(q[0] - r), Math.abs(q[1] - c)) <= 4))) { toast('此处无法放置：资源点（含镜像点）需要距出生点 4 格以外', 'warn'); return; }
   await locked(async () => {
     try {
       const r = await run('place_resource_manual', { row: cell.row, col: cell.col, mirrored: true, mirroring: $('mirror').value }, '正在放置资源点…', { silent: true });
@@ -2929,8 +3277,9 @@ async function commitStroke(points) {
   if (!points.length || !guard() || !engineStateUsable('draw_brush_walls')) { scheduleRender(); return; }
   await locked(async () => {
     try {
-      await run('draw_brush_walls', { points: compactStroke(points, S.brushSize), value: S.brushErasing ? 0 : S.brushValue, brush_size: S.brushSize }, '正在绘制墙体…', { silent: true });
-      pushGlobal('brush');
+      const stroke = { points: compactStroke(points, S.brushSize), value: S.brushErasing ? 0 : S.brushValue, brush_size: S.brushSize };
+      await run('draw_brush_walls', stroke, '正在绘制墙体…', { silent: true });
+      pushBrushOp({ stroke });
       setStatus(S.brushErasing ? '已擦除墙体' : S.brushValue === 2 ? '已绘制缺口' : '已绘制墙体');
     } catch { /* 已提示 */ }
   });
@@ -2946,7 +3295,7 @@ function endGesture(g, e) {
       return;
     case 'spawn':
       drag = null;
-      if (g.moved && g.target) moveSpawn(g.index, g.target);
+      if (g.moved && g.target) moveSpawn(g.index, g.target, { link: linkActive(e.shiftKey) });
       else selectSpawn(S.selectedSpawn === g.index ? -1 : g.index);
       scheduleRender(); return;
     case 'context': if (!g.moved) contextDelete(cell); return;
@@ -2990,6 +3339,7 @@ function bindCanvas() {
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.addEventListener('pointerdown', e => {
     if (!S.snapshot) return;
+    stopViewAnim();
     try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (isNarrow()) closeDrawer();
@@ -3047,7 +3397,7 @@ function bindCanvas() {
     } else if (g.type === 'measure') {
       if (g.moved && validCell(cell)) measureDragTo(g.start, cell, false);
     } else if (g.type === 'spawn') {
-      if (g.moved && validCell(cell)) { g.target = { row: cell.row, col: cell.col }; scheduleRender(); }
+      if (g.moved && validCell(cell)) { g.target = { row: cell.row, col: cell.col }; g.link = linkActive(e.shiftKey); scheduleRender(); }
     } else if (g.moved && g.type !== 'context') {
       S.view.x += e.clientX - g.lx; S.view.y += e.clientY - g.ly; S.view.fitted = false;
       scheduleRender();
@@ -3331,16 +3681,14 @@ async function parseTmx(bytes) {
   const { resGids, cliffRange } = itemTileInfo(xml);
   const isCliffGid = g => cliffRange.some(([a, b]) => g >= a && g < b);
   const items = itemsRaw ? Int32Array.from(itemsRaw, v => { const g = v & 0x1fffffff; return g && !isCliffGid(g) ? 1 : 0; }) : new Int32Array(rows * cols);
-  let resources = components(items, rows, cols);
+  /* 3.36.0 修复：资源池中心瓦片自带 res_pool 属性，直接按它定位。旧版对整个 Items 图层做连通分量再取重心，两个资源池只要斜角相邻
+   * 就会被并成一个：近家资源每点 10 个时，110 个资源点保存后再恢复只剩 85 个、坐标正确的只有 70 个。没有 res_pool 属性的第三方地图仍用连通分量。 */
+  let resources = null;
   if (itemsRaw && resGids.size) {
-    resources = resources.filter(([r, c]) => {
-      for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
-        const y = r + dr, x = c + dc;
-        if (y >= 0 && x >= 0 && y < rows && x < cols && resGids.has(itemsRaw[y * cols + x] & 0x1fffffff)) return true;
-      }
-      return false;
-    });
+    const centers = Uint8Array.from(itemsRaw, v => resGids.has(v & 0x1fffffff) ? 1 : 0);
+    resources = components(centers, rows, cols);
   }
+  if (!resources) resources = components(items, rows, cols);
   const unitsRaw = layerOf('Units');
   const spawns = readSpawnSlots(unitsRaw, cols, cc);
   return {
@@ -3783,49 +4131,54 @@ async function repairGroundPlacements(s, tmx) {
   let cur = tmx;
   const stats = { tmx: cur, movedCc: 0, droppedCc: 0, movedRes: 0, droppedRes: 0 };
 
-  /* ① 资源点：先清掉不合法点的 footprint，再在附近找合规位置（或删除），同步 items_matrix 与 Items 图层。
-   *    TMX 没有 res_pool 瓦片（第三方 / 外部瓦片集）时无法写回 Items 图层，跳过资源修补以免快照与 TMX 不一致。 */
-  if (pool) {
-    const res = (s.resource_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
-    const badRes = res.filter(p => !groundFootprintOk(s, p[0], p[1], 1));
-    const removedRes = [], addedRes = [];
-    for (const p of badRes) { mutateItemsFootprint(s, p, pool, true, cols); removedRes.push(p); }
-    const keptRes = res.filter(p => !badRes.includes(p));
-    const finalRes = [...keptRes];
-    const resSep = NEAR_RES_SEP;
+  /* 3.36.0：顺序改为「腾出不合格资源池的格子 → 迁移出生点 → 迁移资源点」。旧版先搬资源点，它可能正好占掉出生点附近唯一的合法落点，
+   * 出生点随后因无处可去被移除（合成用例 8 次里触发 3～4 次）。出生点比资源点重要，应当先挑位置。
+   * TMX 没有 res_pool 瓦片（第三方 / 外部瓦片集）时无法写回 Items 图层，跳过资源修补以免快照与 TMX 不一致。 */
+  const res = (s.resource_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
+  const badRes = res.filter(p => !groundFootprintOk(s, p[0], p[1], 1));
+  if (pool) for (const p of badRes) mutateItemsFootprint(s, p, pool, true, cols);
+
+  /* ① 出生点：只把 footprint 压到水/岩浆上的点就近重安置；目标格用完整 spawnCellValid 校验，与已有出生点保持最小间距 */
+  const cc = (s.cc_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
+  const badCc = cc.filter(p => !groundFootprintOk(s, p[0], p[1], 1));
+  // 3.36.0：原位替换而不是「剔除后追加到末尾」，玩家编号不因迁移而改变；ccMap 供调用方把手动队伍带过去
+  const slots = cc.map(p => badCc.includes(p) ? null : p);
+  const sep = Math.max(3, Math.min(rows, cols) * 0.04);
+  cc.forEach((p, i) => {
+    if (slots[i]) return;
+    slots[i] = nearestValidCell(s, p[0], p[1], 14, (r, c) =>
+      spawnCellValid(s, r, c) && groundFootprintOk(s, r, c, 1)
+      && slots.every(q => !q || Math.hypot(q[0] - r, q[1] - c) >= sep));
+    if (slots[i]) stats.movedCc++; else stats.droppedCc++;
+  });
+  const finalCc = slots.filter(Boolean);
+  if (badCc.length) {
+    stats.ccMap = cc.map((p, i) => [p, slots[i]]);
+    s.cc_positions = finalCc.map(p => [p[0], p[1]]);
+    if (s.meta) s.meta.num_command_centers = finalCc.length;
+  }
+
+  /* ② 资源点：在附近找合规位置（或删除），同步 items_matrix 与 Items 图层 */
+  if (pool && badRes.length) {
+    const finalRes = res.filter(p => !badRes.includes(p)), addedRes = [];
     for (const p of badRes) {
-      const target = nearestValidCell(s, p[0], p[1], 8, (r, c) =>
+      const target = nearestValidCell(s, p[0], p[1], 20, (r, c) => // 3.36.0：8 → 20 格，出生点先占位后仍能找到落脚处；近处有位置时结果不变
         groundFootprintOk(s, r, c, 1) && resourceCellValid(s, r, c, { edgeMargin: 1 })
-        && finalRes.every(q => Math.hypot(q[0] - r, q[1] - c) >= resSep)
+        && finalRes.every(q => Math.hypot(q[0] - r, q[1] - c) >= NEAR_RES_SEP)
         // 与引擎 add_resource_pulls 一致：资源池中心距出生点 Chebyshev > 4（否则池边会压进出生点半径 2 的检查圈）
         && (s.cc_positions || []).every(q => Math.max(Math.abs(q[0] - r), Math.abs(q[1] - c)) > 4));
       if (target) { finalRes.push(target); addedRes.push(target); mutateItemsFootprint(s, target, pool, false, cols); stats.movedRes++; }
       else stats.droppedRes++;
     }
-    if (removedRes.length || addedRes.length) {
-      s.resource_positions = finalRes.map(p => [p[0], p[1]]);
-      if (s.meta) s.meta.num_resource_pulls = finalRes.length;
-      if (removedRes.length) { const r = await patchTmxItemsRemove(cur, removedRes); if (r.changed) cur = r.tmx; }
-      if (addedRes.length) { const r = await patchTmxItems(cur, addedRes); if (r.changed) cur = r.tmx; }
-      stats.tmx = cur;
-    }
+    s.resource_positions = finalRes.map(p => [p[0], p[1]]);
+    if (s.meta) s.meta.num_resource_pulls = finalRes.length;
+    const a = await patchTmxItemsRemove(cur, badRes); if (a.changed) cur = a.tmx;
+    if (addedRes.length) { const b = await patchTmxItems(cur, addedRes); if (b.changed) cur = b.tmx; }
+    stats.tmx = cur;
   }
 
-  /* ② 出生点：同样只把 footprint 压到水/岩浆上的点就近重安置；目标格用完整 spawnCellValid 校验，与已有出生点保持最小间距 */
-  const cc = (s.cc_positions || []).map(p => [Math.round(p[0]), Math.round(p[1])]);
-  const badCc = cc.filter(p => !groundFootprintOk(s, p[0], p[1], 1));
-  const finalCc = cc.filter(p => !badCc.includes(p));
-  const sep = Math.max(3, Math.min(rows, cols) * 0.04);
-  for (const p of badCc) {
-    const target = nearestValidCell(s, p[0], p[1], 14, (r, c) =>
-      spawnCellValid(s, r, c) && groundFootprintOk(s, r, c, 1)
-      && finalCc.every(q => Math.hypot(q[0] - r, q[1] - c) >= sep));
-    if (target) { finalCc.push(target); stats.movedCc++; }
-    else stats.droppedCc++;
-  }
+  /* ③ 最后写 Units：起始建造者要避开迁移后的资源池 */
   if (badCc.length) {
-    s.cc_positions = finalCc.map(p => [p[0], p[1]]);
-    if (s.meta) s.meta.num_command_centers = finalCc.length;
     syncUnitsMatrix(s, finalCc);
     const r = await patchTmxUnits(cur, finalCc, s);
     if (r.changed) cur = r.tmx;
@@ -4050,7 +4403,9 @@ function localReachable(s, from, to, rows, cols, maxR) {
  *  A 严格（陆路可达 + 离其它出生点≥NEAR_RES_SPAWN_SEP）→ B 放宽可达性 → C 再放宽离其它出生点的距离。
  *  候选格先按离出生点的距离升序排列（优先就近），再用出生点坐标播种的随机数在等距小窗口内打乱，
  *  兼顾「就近」与「同样条件下带点随机」。*/
-function pickResourcePoints(s, spawn, { min, max, count }, rows, cols, reserved, others, edgeMargin = 1) {
+/*  3.36.0 修复：taken = 本次已为其他出生点选中的点。旧版只排除「完全同一格」，相邻出生点的环带重叠时会把两个 3×3 资源池叠在一起
+ *  （每点 6 个、120×120 时实测出现 2 处重叠，甚至同一格重复），导出的瓦片互相覆盖。 */
+function pickResourcePoints(s, spawn, { min, max, count }, rows, cols, reserved, others, edgeMargin = 1, taken = []) {
   if (count <= 0) return { points: [], tier: 'none' };
   const rng = seededRng(hashSeed(spawn[0], spawn[1], count));
   const r0 = Math.max(0, spawn[0] - max), r1 = Math.min(rows - 1, spawn[0] + max);
@@ -4068,7 +4423,8 @@ function pickResourcePoints(s, spawn, { min, max, count }, rows, cols, reserved,
     for (let k = end - 1; k > i; k--) { const j = i + Math.floor(rng() * (k - i + 1)); const t = cands[k]; cands[k] = cands[j]; cands[j] = t; }
   }
   const chosen = [];
-  const sepOk = cd => chosen.every(p => Math.hypot(p.r - cd.r, p.c - cd.c) >= NEAR_RES_SEP);
+  const sepOk = cd => chosen.every(p => Math.hypot(p.r - cd.r, p.c - cd.c) >= NEAR_RES_SEP)
+    && taken.every(p => Math.hypot(p[0] - cd.r, p[1] - cd.c) >= NEAR_RES_SEP);
   const tryPick = predicate => {
     for (const cd of cands) {
       if (chosen.length >= count) break;
@@ -4116,7 +4472,7 @@ function planNearSpawnResources(s, spawns, opts = {}) {
   const existing = (s.resource_positions || []).map(p => [p[0], p[1]]);
   const reserved = new Set(existing.map(keyOf));
   const groups = groupSpawnOrbits(spawns, rows, cols);
-  const added = [];
+  const added = [], taken = []; // taken：本轮已选中的点，所有出生点共用
   const countNear = sp => existing.filter(p => { const d = Math.hypot(p[0] - sp[0], p[1] - sp[1]); return d >= min && d <= max; }).length;
   let worstTier = null;
   const rankTier = { A: 0, B: 1, C: 2, partial: 3, none: 4 };
@@ -4125,8 +4481,8 @@ function planNearSpawnResources(s, spawns, opts = {}) {
     const primary = group[0], spawnP = spawns[primary.idx];
     const need = Math.max(0, perSpawn - countNear(spawnP));
     const others = spawns.filter((_, i) => i !== primary.idx);
-    const picked = need > 0 ? pickResourcePoints(s, spawnP, { min, max, count: need }, rows, cols, reserved, others) : { points: [], tier: 'none' };
-    picked.points.forEach(p => { reserved.add(keyOf(p)); added.push({ owner: primary.idx, p }); });
+    const picked = need > 0 ? pickResourcePoints(s, spawnP, { min, max, count: need }, rows, cols, reserved, others, 1, taken) : { points: [], tier: 'none' };
+    picked.points.forEach(p => { reserved.add(keyOf(p)); taken.push(p); added.push({ owner: primary.idx, p }); });
     if (need > 0) worstTier = worstTier ? worse(worstTier, picked.tier) : picked.tier;
     for (let gi = 1; gi < group.length; gi++) {
       const mem = group[gi], memSpawn = spawns[mem.idx];
@@ -4141,17 +4497,18 @@ function planNearSpawnResources(s, spawns, opts = {}) {
           if (fr < 0 || fc < 0 || fr >= rows || fc >= cols) continue;
           if (reserved.has(keyOf([fr, fc]))) continue;
           if (!resourceCellValid(s, fr, fc, { edgeMargin: 1 })) continue;
+          if ([...taken, ...got].some(p => Math.hypot(p[0] - fr, p[1] - fc) < NEAR_RES_SEP)) continue;
           got.push([fr, fc]);
         }
       }
       let tierM = got.length >= needM ? (flipFn ? 'A' : 'none') : null;
       if (got.length < needM) {
         const othersM = spawns.filter((_, i) => i !== mem.idx);
-        const extra = pickResourcePoints(s, memSpawn, { min, max, count: needM - got.length }, rows, cols, reserved, othersM);
+        const extra = pickResourcePoints(s, memSpawn, { min, max, count: needM - got.length }, rows, cols, reserved, othersM, 1, [...taken, ...got]);
         got = got.concat(extra.points);
         tierM = got.length >= needM ? (tierM && tierM !== 'A' ? tierM : extra.tier) : (extra.tier === 'none' ? (tierM || 'partial') : extra.tier);
       }
-      got.forEach(p => { reserved.add(keyOf(p)); added.push({ owner: mem.idx, p }); });
+      got.forEach(p => { reserved.add(keyOf(p)); taken.push(p); added.push({ owner: mem.idx, p }); });
       worstTier = worstTier ? worse(worstTier, tierM || 'none') : (tierM || 'none');
     }
   }
@@ -4354,7 +4711,7 @@ async function prepareTmxForExport() {
     const c = await uiChoice('地图已修改', `生成 TMX 之后，地形 / 墙体 / 资源又被编辑过，当前 TMX 与画布不一致。${alive ? '建议重新生成 TMX 后再导出。' : '（引擎状态已失效，只能导出旧版）'}`, buttons);
     if (!c || c === 'cancel') return null;
     if (c === 'regen') {
-      await run('run_finalize', { blueprintXml: await blueprint() }, '正在重新生成 TMX…');
+      await finalizeOnEngine('正在重新生成 TMX…');
       if (S.tmxDirty) return null;
     }
   }
@@ -4468,7 +4825,7 @@ function zipStore(entries) {
  * 新实现：长边固定缩放到 500（小图放大、大图缩小，像素风最近邻采样），标注尺寸按图片尺寸而不是格子尺寸计算，
  *       并按出生点最小间距自动收缩避免重叠；超限时按 8% 步长逐级缩小，同时报告最终尺寸 / 体积。 */
 const PNG_MAX_DIM = 500, PNG_MAX_BYTES = 512 * 1024;
-const PNG_STYLES = { full: '标注：编号 + 资源', dots: '标注：仅点位', terrain: '纯地形' };
+const PNG_STYLES = { full: '标注：编号 + 资源', dots: '标注：仅点位', terrain: '纯地形', tiles: '实景贴图 + 编号' };
 function mapPngStyle() { const v = $('mapPngStyle')?.value; return PNG_STYLES[v] ? v : 'full'; }
 function drawPngSpawn(ctx, x, y, R, team, label) {
   ctx.beginPath(); ctx.arc(x, y + Math.max(0.8, R * 0.14), R, 0, Math.PI * 2); ctx.fillStyle = 'rgba(0,0,0,.42)'; ctx.fill();
@@ -4497,9 +4854,11 @@ function drawExportPng(maxDim = PNG_MAX_DIM, style = mapPngStyle()) {
   const ctx = cv.getContext('2d');
   ctx.fillStyle = '#0a1423'; ctx.fillRect(0, 0, w, h);
   ctx.imageSmoothingEnabled = false;
-  const base = baseCanvasFor(terrainMatrix() || getMatrix('id_matrix'));
+  const real = style === 'tiles' ? tilePicture() : null; // 3.36.0：实景样式；贴图不可用时退回色块
+  const base = real || baseCanvasFor(terrainMatrix() || getMatrix('id_matrix'));
+  if (real) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; }
   if (base) ctx.drawImage(base, 0, 0, w, h);
-  const wall = wallLayerFor();
+  const wall = real ? null : wallLayerFor();
   if (wall) ctx.drawImage(wall, 0, 0, w, h);
   if (style === 'terrain') return cv;
   ctx.imageSmoothingEnabled = true;
@@ -4517,14 +4876,20 @@ function drawExportPng(maxDim = PNG_MAX_DIM, style = mapPngStyle()) {
     for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) dMin = Math.min(dMin, Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]));
     if (Number.isFinite(dMin)) R = clamp(Math.min(R, dMin * 0.48), 2.6, 11);
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    const numbered = style === 'full' && R >= 4.6;
+      const numbered = (style === 'full' || style === 'tiles') && R >= 4.6;
     sp.forEach((q, i) => { const [x, y] = pts[i]; drawPngSpawn(ctx, x, y, R, teamOf(q, i), numbered ? String(i + 1) : ''); });
   }
   return cv;
 }
-const canvasToPng = cv => new Promise(r => cv.toBlob(r, 'image/png'));
+/* 3.36.0：toBlob 在 Chromium 里排在「空闲任务」执行，页面上只要有持续动画（动态主题、选中出生点的呼吸圈）就可能被推迟好几秒。
+ * 中小尺寸（海报及以下）改用同步编码，几十毫秒即可完成；超大图仍走 toBlob，避免卡住界面。 */
+const canvasToPng = cv => new Promise(r => {
+  if (cv.width * cv.height <= 2.6e6) try { r(new Blob([base64ToBytes(cv.toDataURL('image/png').split(',')[1])], { type: 'image/png' })); return; } catch (e) { console.warn('同步编码失败，改用 toBlob', e); }
+  cv.toBlob(r, 'image/png');
+});
 /** 返回 { bytes, width, height, size, style, steps }；无法满足 512KB 时返回 null */
 async function buildMapPngInfo(style = mapPngStyle()) {
+  if (style === 'tiles') await prepareTilePicture();
   let maxDim = PNG_MAX_DIM;
   for (let step = 0; step < 14; step++) {
     const cv = drawExportPng(maxDim, style); if (!cv) return null;
@@ -4904,6 +5269,11 @@ function doctorVerdicts(a) {
       const lv = levelOfRatio(a.terr.ratio), A = a.terr.share.A / Math.max(1, a.terr.owned), B = a.terr.share.B / Math.max(1, a.terr.owned);
       out.push({ level: lv, title: `领地 A ${pct(A)} ／ B ${pct(B)}`, detail: lv === 'ok' ? '按行走距离划分，双方可控制的地盘基本对等。' : `双方地盘相差较大（平衡度 ${Math.round(a.terr.ratio * 100)}%）。可开启「领地」图层查看分界，再调整出生点位置。` });
     }
+      // 3.36.0：两队总量相等时，旧版不会提示「同队内有人地盘只有别人的几分之一」（山湖 4 对称 8 人图实测 20.9% 对 4.1%，体检仍说没有问题）
+    if (a.hasBoth) {
+      const small = playerRows(a).filter(r => r.flags.terr).map(r => r.i);
+      if (small.length) out.push({ level: 'warn', title: `${small.length} 位玩家的地盘明显偏小`, detail: `${names(small)} 号出生点按行走距离能控制的地盘不到人均的 75%，两队总量虽然接近，队内发展空间差距较大。可拖动出生点拉开间距，或用「一键微调」。`, spawn: small[0] });
+    }
     const R = a.rush, F = a.ffaStats;
     if (F) { // 3.19.0：FFA 体检结论
       const lt = levelOfRatio(F.terrBal + 0.15); // 多人混战领地天然有差异，阈值比两队对抗宽 15%
@@ -5079,8 +5449,8 @@ function drawTerritory(ctx, rows, cols, fadeK) {
   const snap = snapId(S.snapshot), sig = analysisSig();
   if (!terrCache || terrCache.snap !== snap) buildTerritoryNow();            // 新地图：同步生成一次
   else if (terrCache.sig !== sig) {                                           // 仅出生点变化：防抖重算，期间先显示旧图
-    clearTimeout(terrTimer);
-    terrTimer = setTimeout(() => { buildTerritoryNow(); scheduleRender(); }, 90);
+    // 3.36.0 修复：选中出生点 / 开着路线时画布每 50～66ms 重绘一次，旧版每次重绘都把 90ms 的定时器推倒重来，领地迟迟不更新
+    if (!terrTimer) terrTimer = setTimeout(() => { terrTimer = 0; buildTerritoryNow(); scheduleRender(); }, 90);
   }
   const cv = terrCache?.canvas; if (!cv) return false;
   const g = cv._grid, k = clamp((performance.now() - terrFade) / 420, 0, 1), z = S.view.zoom;
@@ -5159,7 +5529,7 @@ function setRoutesLayer(on) {
   $('mapPanel')?.classList.toggle('routes-on', S.layers.routes);
   if (on && S.snapshot) {
     const a = (() => { try { return analyzeMap(); } catch { return null; } })();
-    if (!a?.hasBoth) toast('需要两支队伍都有出生点才能计算接敌路线', 'info');
+    if (!a?.hasBoth && !(a?.ffa && a.n >= 2)) toast(a?.ffa ? '至少需要 2 个出生点才能计算接敌路线' : '需要两支队伍都有出生点才能计算接敌路线', 'info');
   } else if (on) toast('生成地图后即可查看接敌路线', 'info');
   scheduleRender();
 }
@@ -5181,7 +5551,7 @@ function buildRoutesNow() {
   const sig = analysisSig(), snap = snapId(S.snapshot), routes = [];
   try {
     const a = analyzeMap();
-    if (a?.hasBoth) {
+    if (a?.hasBoth || (a?.ffa && a.n >= 2)) { // 3.36.0 修复：自由混战的路线早已算好，旧版却只在两队模式下绘制
       const g = a.terr.grid, seen = new Set();
       a.rush.list.forEach((r, i) => {
         if (!r.path || r.path.length < 2) return;
@@ -5197,7 +5567,7 @@ function drawRoutes(ctx, now) {
   if (!S.snapshot) return;
   const snap = snapId(S.snapshot), sig = analysisSig();
   if (!routeCache || routeCache.snap !== snap) buildRoutesNow();
-  else if (routeCache.sig !== sig) { clearTimeout(routeTimer); routeTimer = setTimeout(() => { buildRoutesNow(); scheduleRender(); }, 90); }
+  else if (routeCache.sig !== sig) { if (!routeTimer) routeTimer = setTimeout(() => { routeTimer = 0; buildRoutesNow(); scheduleRender(); }, 90); }
   const rs = routeCache?.routes || []; if (!rs.length) return;
   const sel = S.selectedSpawn, z = S.view.zoom, w = clamp(z * 0.5, 1.6, 4);
   const off = S.animate ? -(now / 28) % 16 : 0;
@@ -5303,7 +5673,12 @@ async function generateBestOf() {
         catch (e2) { if (e2.cancelled) { cancelled = true; break; } console.warn('候选生成失败', e2); failed++; continue; }
       }
       await nextFrame();
-      const c = buildCandidate(r, i);
+      // 3.36.0：候选图与正常生成走同一套「成图地形真值 + 落点体检」，旧版漏掉了这一步
+    try {
+      const fin = await finalTerrainFromTmx(r?.tmx_bytes);
+      if (fin && applyFinalTerrain(r.snapshot, fin)) r.tmx_bytes = (await repairGroundPlacements(r.snapshot, r.tmx_bytes)).tmx;
+    } catch (e) { console.warn('候选落点体检失败', e); }
+    const c = buildCandidate(r, i);
       if (c) { c.params = p; cands.push(c); addBusyThumb(c); } // 3.19.0：记下生成参数，采用后配方码以它为准
       else failed++;
     }
@@ -5361,7 +5736,7 @@ async function showCandidates(cands, cancelled, want = cands.length, failed = 0)
 async function candidateTmx(c) {
   let tmx = c.tmx;
   if (c.nearResAdded?.length) { try { const r = await patchTmxItems(tmx, c.nearResAdded); if (r.changed) tmx = r.tmx; } catch (e) { console.warn('候选写入近家资源点失败', e); } }
-  try { const r = await patchTmxUnits(tmx, c.spawns); if (r.changed) tmx = r.tmx; } catch (e) { console.warn('候选写入出生点失败', e); }
+  try { const r = await patchTmxUnits(tmx, c.spawns, c.snap); if (r.changed) tmx = r.tmx; } catch (e) { console.warn('候选写入出生点失败', e); } // 3.36.0 修复：建造者落点按候选自己的地形找，旧版用的是当前画布上的地图
   return tmx;
 }
 async function candidatePng(c) {
@@ -5471,8 +5846,10 @@ function buildPoster() {
   ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 36; ctx.shadowOffsetY = 12;
   roundRectPath(ctx, mx, my, mw, mh, 18); ctx.fillStyle = '#050b14'; ctx.fill(); ctx.restore();
   ctx.save(); roundRectPath(ctx, mx, my, mw, mh, 18); ctx.clip(); ctx.imageSmoothingEnabled = false;
-  const base = baseCanvasFor(terrainMatrix() || getMatrix('id_matrix')); if (base) ctx.drawImage(base, mx, my, mw, mh);
-  const wall = wallLayerFor(); if (wall) ctx.drawImage(wall, mx, my, mw, mh);
+  const real = S.layers.tiles ? tilePicture() : null; if (real) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; }
+  const base = real || baseCanvasFor(terrainMatrix() || getMatrix('id_matrix')); if (base) ctx.drawImage(base, mx, my, mw, mh);
+  const wall = real ? null : wallLayerFor(); if (wall) ctx.drawImage(wall, mx, my, mw, mh);
+  if (S.layers.territory && terrCache?.sig !== analysisSig()) buildTerritoryNow(); // 3.36.0：旧版可能把移动出生点之前的领地画进海报
   if (S.layers.territory && terrCache?.canvas && terrCache.snap === snapId(s)) {
     const g = terrCache.canvas._grid; ctx.globalAlpha = 0.5;
     ctx.drawImage(terrCache.canvas, mx, my, g.cols * g.scale * k, g.rows * g.scale * k); ctx.globalAlpha = 1;
@@ -5504,9 +5881,13 @@ function buildPoster() {
     ctx.fillStyle = '#9fb4d3'; ctx.font = `600 17px ${FONT}`; ctx.fillText('体检健康度', cx, cy + R + 44);
     const tiles = [
       ['出生点公平度', `${f.score ?? 0}`, '/100'],
-      ['领地 A / B', a.hasBoth && a.terr.owned ? `${Math.round(a.terr.share.A / a.terr.owned * 100)} : ${Math.round(a.terr.share.B / a.terr.owned * 100)}` : '—', '%'],
+      ...(a.ffa ? [
+        ['领地均衡', `${Math.round(a.ffaStats.terrBal * 100)}`, '%'],
+        ['最近对手', a.rush?.closest >= 0 ? `${Math.round(a.ffaStats.rushAvg)}` : '—', '格 · 平均'],
+        ['资源点', `${res.length}`, '个']
+      ] : [['领地 A / B', a.hasBoth && a.terr.owned ? `${Math.round(a.terr.share.A / a.terr.owned * 100)} : ${Math.round(a.terr.share.B / a.terr.owned * 100)}` : '—', '%'],
       ['接敌距离 A / B', a.rush?.avgA != null && a.rush?.avgB != null ? `${Math.round(a.rush.avgA)} / ${Math.round(a.rush.avgB)}` : '—', '格'],
-      ['资源 A / B', a.hasBoth ? `${a.res.team.A} / ${a.res.team.B}` : `${res.length}`, '个'],
+      ['资源 A / B', a.hasBoth ? `${a.res.team.A} / ${a.res.team.B}` : `${res.length}`, '个']]),
       ['陆路连通', a.conn.allConnected ? '全部连通' : a.conn.teamsApart ? '两岸隔开' : '存在隔断', ''],
       ['地形', `陆地 ${Math.round(a.comp.land * 100)}%`, '']
     ];
@@ -5536,6 +5917,7 @@ async function showPoster() {
   let cv = null, bytes = null;
   try {
     busy(true, '正在绘制分享海报…', '', null, { cancellable: false }); await nextFrame();
+    if (S.layers.tiles) await prepareTilePicture();
     cv = buildPoster();
     const blob = cv && await canvasToPng(cv);
     bytes = blob ? new Uint8Array(await blob.arrayBuffer()) : null;
@@ -5966,7 +6348,7 @@ async function generateShapePipeline(p) {
   await nextFrame();
   try { await smartPlaceAll(p.numPlayers, { history: false, quiet: true, allowPartial: true }); }
   catch (e) { toast(e.message, 'warn', 5000); }
-  await run('run_finalize', { blueprintXml: await blueprint() }, '正在完成地图并生成 TMX…', { stage: '5/5' });
+  await finalizeOnEngine('正在完成地图并生成 TMX…', { stage: '5/5' });
   afterShapeGenerated(seed, r.stats);
   return { seed, stats: r.stats, label: m.label };
 }
@@ -6062,14 +6444,17 @@ const ProjectStore = {
       if (!('indexedDB' in window)) { reject(new Error('IndexedDB 不可用')); return; }
       const req = indexedDB.open('tmx_mapforge', 1);
       req.onupgradeneeded = () => req.result.createObjectStore('kv');
-      req.onsuccess = () => { this.db = req.result; resolve(this.db); };
+      // 3.36.0：系统回收存储进程或其他窗口升级数据库时连接会被关闭；旧版一直拿着失效的连接，之后每次保存都失败
+      req.onsuccess = () => { const db = this.db = req.result; const drop = () => { if (this.db === db) this.db = null; }; db.onclose = drop; db.onversionchange = () => { db.close(); drop(); }; resolve(db); };
       req.onerror = () => reject(req.error);
     });
   },
-  async tx(mode, fn) {
+  async tx(mode, fn, retry = true) {
     const db = await this.open();
+    let t; try { t = db.transaction('kv', mode); }
+    catch (e) { if (this.db === db) this.db = null; if (retry && e?.name === 'InvalidStateError') return this.tx(mode, fn, false); throw e; }
     return new Promise((resolve, reject) => {
-      const t = db.transaction('kv', mode), st = t.objectStore('kv'), req = fn(st);
+      const st = t.objectStore('kv'), req = fn(st);
       t.oncomplete = () => resolve(req?.result);
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error || new Error('事务中止'));
@@ -6150,6 +6535,7 @@ function applyProjectParams(p) {
   }
   updateMirrorHint();
 }
+const readTeams = list => new Map((Array.isArray(list) ? list : []).filter(x => Array.isArray(x) && (x[1] === 'A' || x[1] === 'B'))); // 3.36.0：旧项目里可能存有混战标记
 async function restoreProject(p, label = '项目') {
   let tmx = p.tmx;
   if (typeof tmx === 'string') tmx = base64ToBytes(tmx);
@@ -6164,12 +6550,12 @@ async function restoreProject(p, label = '项目') {
     }
     if (typeof p.recipe === 'string') { const d = decodeRecipe(p.recipe); if (d.data) S.mapRecipe = d.data; } // 3.19.0
     if (Array.isArray(p.spawnPositions)) {
-      S.teamOverrides = new Map(p.teamOverrides || []);
+      S.teamOverrides = readTeams(p.teamOverrides);
       const valid = p.spawnPositions.filter(q => Array.isArray(q) && validCell({ row: q[0], col: q[1] }));
       setSpawns(valid, { markDirty: true });
     }
   } else {
-    S.teamOverrides = new Map(p.teamOverrides || []);
+    S.teamOverrides = readTeams(p.teamOverrides);
   }
   S.polygons = (p.polygons || []).filter(x => Array.isArray(x?.vertices));
   S.polygonSeq = S.polygons.reduce((m, x) => Math.max(m, Number(x.id) || 0), 0) + 1;
@@ -6445,9 +6831,13 @@ async function surpriseGenerate() {
   await generate();
 }
 async function newProject() {
+  if (!guard()) return;
   const ok = await uiConfirm('新建项目', '将清除当前地图、出生点与编辑历史（参数保留）。本机自动保存的草稿也会被清空。', '新建', true);
   if (!ok) return;
   await resetAll({ keepParams: true });
+  // 3.36.0 修复：清空前排队的自动保存会在 1.5 秒后把空项目写回来，下次启动又提示「发现草稿」
+  clearTimeout(autoSaveTimer); autoSaveTimer = null; clearCompare();
+  $('saveStatus').hidden = true;
   try { await ProjectStore.del('current'); await ProjectStore.del('previous'); } catch { /* ignore */ }
   updatePrevButton(false);
   try { localStorage.removeItem(LEGACY_PROJECT_KEY); } catch { /* ignore */ }
@@ -6550,7 +6940,7 @@ function savePrefs() {
       w: p.width, h: p.height, hl: p.heightLevels, ol: p.oceanLevels, pl: p.numPlayers, rs: p.numResources, ts: p.tileset,
       mirror: $('mirror').value, grid: getGrid(), preset: $('gamePreset').value, sym: $('symmetryStrength').value, slot: $('slotOrder').value,
       name: $('mapName').value, smart: S.smartPlacement, autoSave: S.autoSave, animate: S.animate, png: mapPngStyle(), orient: S.orientMode !== 'auto', orientMode: S.orientMode,
-      nearRes: { ...S.nearRes }
+      nearRes: { ...S.nearRes }, link: S.linkMirror, tiles: S.layers.tiles
     }));
   } catch { /* 隐私模式等 */ }
 }
@@ -6569,6 +6959,8 @@ function loadPrefs() {
   if (typeof s.smart === 'boolean') S.smartPlacement = s.smart;
   if (typeof s.autoSave === 'boolean') S.autoSave = s.autoSave;
   if (typeof s.animate === 'boolean') S.animate = s.animate;
+  if (typeof s.link === 'boolean') S.linkMirror = s.link;
+  if (typeof s.tiles === 'boolean') S.layers.tiles = s.tiles;
   if (ORIENT_MODES.includes(s.orientMode)) S.orientMode = s.orientMode;
   else if (s.orient === true) S.orientLegacy = true; // 3.9.0 及更早：只知道「锁了」，不知道锁的是哪个方向
   if (PNG_STYLES[s.png]) set('mapPngStyle', s.png);
@@ -6940,6 +7332,9 @@ function showHelp() {
       <div><kbd>Z</kbd></div><div>专注模式：收起侧栏和顶栏，画布铺满（<kbd>Z</kbd> / <kbd>Esc</kbd> 退出）</div>
       <div><kbd>Y</kbd></div><div>对称检查：标出与镜像位置成片不一致的地形（红 = 陆地 / 水域，橙 = 墙体 / 悬崖；引擎平滑留下的 1～2 格边缘误差会被忽略）以及没有镜像对应点的出生点 / 资源点</div>
       <div><kbd>O</kbd></div><div>公平度一键微调：在当前布局附近移动出生点提高公平度，对称地图仍保持对称，近家资源不受影响（可撤销）</div>
+        <div><kbd>J</kbd></div><div>实景贴图：用 TMX 自带的贴图显示游戏里的样子（命令面板可导出整张实景大图）</div>
+      <div><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></div><div>选中出生点时逐格微调（<kbd>Shift</kbd> = 5 格），未选中时平移画布；拖动出生点时按住 <kbd>Shift</kbd> 可临时切换镜像联动</div>
+      <div><kbd>Enter</kbd> / <kbd>Backspace</kbd></div><div>绘制多边形时：闭合 / 退回一个顶点</div>
       <div><kbd>K</kbd></div><div>落点热力：暖色 = 宽敞、冷色 = 拥挤，准星为最佳落点，可一键放置</div>
       <div><kbd>X</kbd></div><div>新旧对比：拖动分界线对照上一张与当前地图，查看健康度 / 公平度等指标的变化，不满意可一键换回</div>
       <div><kbd>G</kbd></div><div>形态种子画廊：同一套参数一次预览 6 个种子的轮廓，挑中后固定种子或直接生成</div>
@@ -6996,7 +7391,7 @@ window.TMXApp = { toast: (...a) => toast(...a), version: APP_VERSION };
 
 /* ------------------------------------------------------------------ 按钮涟漪 */
 document.addEventListener('pointerdown', e => {
-  const b = e.target.closest('button'); if (!b || b.disabled || b.classList.contains('cell')) return;
+  const b = e.target.closest('button'); if (!b || b.disabled || b.classList.contains('cell') || b.matches(RIPPLE_SEL) || reduceMotion()) return; // 3.36.0：主按钮由 bindRipples 负责，避免两层涟漪叠加
   const r = b.getBoundingClientRect(), s = Math.max(r.width, r.height) * 1.2;
   const rip = document.createElement('span');
   rip.className = 'ripple';
@@ -7020,13 +7415,14 @@ const VIEW_PRESET_KEY = 'tmx_view_preset_v1';
 const LAYER_TOGGLES = [
   ['terrain', 'layerTerrain'], ['spawns', 'layerSpawns'], ['resources', 'layerResources'],
   ['walls', 'layerWalls'], ['grid', 'layerGrid'], ['nearRes', 'layerNearRes'],
-  ['territory', 'layerTerritory'], ['routes', 'layerRoutes'], ['symmetry', 'layerSymmetry'], ['spots', 'layerSpots']
+  ['tiles', 'layerTiles'], ['territory', 'layerTerritory'], ['routes', 'layerRoutes'], ['symmetry', 'layerSymmetry'], ['spots', 'layerSpots']
 ];
 const VIEW_PRESETS = [
   { id: 'edit', name: '编辑', layers: ['terrain', 'spawns', 'resources', 'walls', 'nearRes'] },
   { id: 'tactic', name: '战术', layers: ['terrain', 'spawns', 'resources', 'walls', 'nearRes', 'territory', 'routes'] },
   { id: 'audit', name: '体检', layers: ['terrain', 'spawns', 'resources', 'walls', 'grid', 'nearRes', 'symmetry', 'spots'] },
-  { id: 'clean', name: '纯净', layers: ['terrain'] }
+  { id: 'clean', name: '纯净', layers: ['terrain'] },
+  { id: 'real', name: '实景', layers: ['terrain', 'tiles', 'spawns'] } // 3.36.0
 ];
 function viewPresetId() {
   try { const v = localStorage.getItem(VIEW_PRESET_KEY); return VIEW_PRESETS.some(p => p.id === v) ? v : 'edit'; } catch { return 'edit'; }
@@ -7083,6 +7479,9 @@ const CMDS = [
   { id: 'poster', g: '导出', t: '生成分享海报', kw: 'hb poster haibao fenxiang', map: 1, run: () => showPoster() },
   { id: 'projexp', g: '导出', t: '导出项目文件（.json）', kw: 'xm project json xiangmu', map: 1, run: () => exportProject() },
   { id: 'doctor', g: '分析', t: '地图体检', k: 'D', kw: 'tj doctor tijian jiancha', map: 1, run: () => showMapDoctor() },
+  { id: 'tiles', g: '视图', t: '显示 / 隐藏实景贴图（游戏内效果）', k: 'J', kw: 'sj sjtt tiles real shijing tietu youxi xiaoguo', map: 1, run: () => setTilesLayer(!S.layers.tiles) },
+  { id: 'tilespng', g: '导出', t: '导出实景大图（PNG，最长边 4096）', kw: 'sjdt dc tiles png shijing datu daochu', map: 1, run: () => exportTilesImage() },
+  { id: 'link', g: '出生点', t: '开 / 关镜像联动（移动出生点时对称玩家一起动）', kw: 'jxld link mirror jingxiang liandong', run: clickId('linkToggle') },
   { id: 'measure', g: '分析', t: '测距 + 地形剖面', k: 'U', kw: 'cj measure ceju juli poumian', map: 1, run: () => setMeasure(!measure.on) },
   { id: 'territory', g: '分析', t: '显示 / 隐藏领地图层', k: 'T', kw: 'ld territory lingdi', map: 1, run: () => setTerritoryLayer(!S.layers.territory) },
   { id: 'routes', g: '分析', t: '显示 / 隐藏接敌路线', k: 'L', kw: 'jd rush route jiedi luxian', map: 1, run: () => setRoutesLayer(!S.layers.routes) },
@@ -7278,7 +7677,7 @@ function rollMapName(announce = false) {
   const noun = shapeActive() ? pick(NAME_NOUN[shapeState.id] || NAME_CLASSIC) : pick(NAME_CLASSIC);
   let pre = pick(NAME_PREFIX[theme] || NAME_PREFIX[5]);
   if (noun.startsWith(pre.slice(-1))) pre = pick(NAME_PREFIX[theme] || NAME_PREFIX[5]); // 避免「雪原雪原」式的重字
-  const mode = n >= 2 && n % 2 === 0 ? `${n / 2}v${n / 2}` : n ? `${n}人` : '';
+  const mode = isFFA() ? (n ? `${n}人混战` : '') : n >= 2 && n % 2 === 0 ? `${n / 2}v${n / 2}` : n ? `${n}人` : '';
   const name = `${pre}${noun}${mode ? '·' + mode : ''}`;
   const el = $('mapName'); el.value = name; flashInput('mapName');
   el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -7422,7 +7821,7 @@ function decodeRecipe(text) {
 }
 function recipeSummary(d) {
   const shape = d.shape === 'classic' ? '经典地形' : `「${shapeMeta(d.shape)?.label || d.shape}」形态 · 种子 ${d.seed}`;
-  const n = d.pl, mode = n >= 2 && n % 2 === 0 ? `${n / 2}v${n / 2}` : `${n} 人`;
+  const n = d.pl, mode = d.preset === 'ffa' ? `${n} 人混战` : n >= 2 && n % 2 === 0 ? `${n / 2}v${n / 2}` : `${n} 人`;
   const gs = Array.isArray(d.grid) ? d.grid.length : 5;
   return `${d.w}×${d.h} · ${SHAPE_THEMES[d.ts] || '模板' + d.ts}主题 · ${shape} · ${MIRROR_LABELS[d.mirror] || d.mirror} · ${mode} · 资源 ${d.rs}${gs !== 5 ? ` · 网格 ${gs}×${gs}` : ''}`;
 }
@@ -7430,7 +7829,8 @@ function applyRecipe(d) {
   const set = (id, val) => { const el = $(id); if (el && val != null && String(el.value) !== String(val)) { el.value = val; flashInput(id); } };
   set('width', d.w); set('height', d.h); set('tileset', d.ts); set('mirror', d.mirror); set('heightLevels', d.hl); set('oceanLevels', d.ol);
   set('players', d.pl); set('resources', d.rs);
-  if (d.preset) { setPresetValue(d.preset); onTeamModeChange({ quiet: true }); }
+  if (d.preset) setPresetValue(d.preset); else { if (isFFA()) setPresetValue('free'); syncPresetFromPlayers(); }
+  onTeamModeChange({ quiet: true });
   set('symmetryStrength', d.sym); set('slotOrder', d.slot);
   renderGrid(d.grid, { resetHistory: true });
   S.nearRes = { enabled: d.near.enabled, perSpawn: clamp(Number(d.near.perSpawn) || 2, NEAR_RES_PER_SPAWN_MIN, NEAR_RES_PER_SPAWN_MAX), min: d.near.min, max: Math.max(d.near.min, d.near.max) };
@@ -7458,7 +7858,11 @@ async function copyText(text) {
 async function copyRecipe() {
   const d = recipeData(), code = encodeRecipe(d);
   // 3.19.0：配方码按当前地图的生成参数编码；界面参数改过但还没重新生成时说明一下，避免用户以为复制的是界面参数
-  let uiDiff = false; try { uiDiff = !!(S.snapshot && S.mapRecipe) && encodeRecipe(recipeFrom(params(), null)) !== code; } catch { /* ignore */ }
+  let uiDiff = false; try { if (S.snapshot && S.mapRecipe) {
+    const ui = recipeFrom(params(), null);
+    if (String($('shapeSeed').value).trim() === '' && ui.shape === d.shape) ui.seed = d.seed; // 3.36.0 修复：种子留空时生成后会换成下一个随机种子，旧版因此总是误报「参数改过」
+    uiDiff = encodeRecipe(ui) !== code;
+  } } catch { /* ignore */ }
   const ok = await copyText(code);
   const btn = $('recipeCopy');
   if (btn) { btn.classList.remove('copied'); void btn.offsetWidth; btn.classList.add('copied'); clearTimeout(btn._t); btn._t = setTimeout(() => btn.classList.remove('copied'), 1600); }
@@ -7780,7 +8184,7 @@ function drawSymmetry(ctx, rows, cols, fadeK) {
   if (!S.layers.symmetry || !S.snapshot) return false;
   const sig = analysisSig() + '|' + symmetryModeOf();
   if (!symCache || symCache.snap !== snapId(S.snapshot)) { try { analyzeSymmetry(); } catch (e) { console.warn(e); } if (symCache) symCache.snap = snapId(S.snapshot); }
-  else if (symCache.sig !== sig) { clearTimeout(symTimer); symTimer = setTimeout(() => { try { analyzeSymmetry(); if (symCache) symCache.snap = snapId(S.snapshot); } catch (e) { console.warn(e); } scheduleRender(); }, 120); }
+  else if (symCache.sig !== sig) { if (!symTimer) symTimer = setTimeout(() => { symTimer = 0; try { analyzeSymmetry(); if (symCache) symCache.snap = snapId(S.snapshot); } catch (e) { console.warn(e); } scheduleRender(); }, 120); }
   const r = symCache?.result; if (!r?.mode) return false;
   const k = clamp((performance.now() - symFade) / 420, 0, 1), z = S.view.zoom, x0 = S.view.x, y0 = S.view.y;
   ctx.save(); ctx.globalAlpha = (0.3 + 0.7 * k) * fadeK;
@@ -8005,8 +8409,9 @@ function optimizeSpawnLayout(start, { rounds = 10, tries = 14, seed = 1, r0 = 0.
   const sep = Math.max(4, minDim * 0.03), target = Math.max(4, Math.sqrt(rows * cols / start.length) * 0.62);
   // 目标函数 = 公平度（未取整）+ 「每个人到最近邻居的间距」的平滑项。只看公平度时，分数由最近的那一对决定，
   // 移动其他点不改变分数，爬山会卡在平台上；平滑项让「把所有人都拉开一点」也算进步。最终是否采用仍以公平度本身为准。
+  const teams = isFFA() ? null : start.map((q, i) => teamOf(q, i)); // 3.36.0：微调只改位置，队伍固定为微调前的分配
   const obj = list => {
-    const f = spawnFairness(list, s).raw ?? 0;
+    const f = spawnFairness(list, s, teams).raw ?? 0;
     let soft = 0;
     for (let i = 0; i < list.length; i++) { let d = Infinity; for (let j = 0; j < list.length; j++) if (j !== i) d = Math.min(d, dist2(list[i], list[j])); soft += Math.min(1, d / target); }
     return f + 6 * soft / list.length;
@@ -8036,7 +8441,7 @@ function optimizeSpawnLayout(start, { rounds = 10, tries = 14, seed = 1, r0 = 0.
     if (!adaptive || !improved) radius = Math.max(2, Math.round(radius * 0.72));
     improved = false;
   }
-  return { list: cur, raw: spawnFairness(cur, s).raw, moves: movedIdx.size, groups: groups.length };
+  return { list: cur, raw: spawnFairness(cur, s, teams).raw, moves: movedIdx.size, groups: groups.length, teams };
 }
 async function tuneFairness() {
   if (!S.snapshot) { toast('请先生成或导入地图', 'warn'); return; }
@@ -8057,10 +8462,12 @@ async function tuneFairness() {
       await sleep(0); // 每次之间让出主线程，忙碌提示保持流畅
     }
   } finally { busy(false); }
-  const f1 = spawnFairness(r.list);
+  const f1 = spawnFairness(r.list, S.snapshot, r.teams);
   if (!r.moves || f1.raw <= f0.raw + 0.05) { toast(`当前布局已接近最优（公平度 ${f0.score}），没有找到更好的位置`, 'info', 3600); return; }
   pushSpawnHistory();
   startSpawnTween(start);
+  // 3.36.0 修复：手动改过的队伍、导入地图按槽位写入的队伍都以坐标为键，微调挪动后旧版会丢失，玩家悄悄换队
+  if (r.teams) carryTeams(start, r.list, r.teams);
   setSpawns(r.list);
   afterSpawnChange();
   pulseGauge();
@@ -8276,7 +8683,8 @@ function bindControls() {
   $('mapPngStyle').onchange = () => { queuePrefs(); toast(`小地图样式：${PNG_STYLES[mapPngStyle()]}`); };
   $('exportZip').onclick = () => exportZipFn();
   $('quickTab').onclick = () => setMode('quick');
-  $('wizardTab').onclick = () => setMode('wizard');
+  // 3.36.0：切到分步编辑时把步骤卡片滚到眼前；它排在侧栏最下方，旧版点了标签后看不出任何变化
+  $('wizardTab').onclick = () => { setMode('wizard'); requestAnimationFrame(() => $('wizardSec').scrollIntoView({ block: 'start', behavior: reduceMotion() ? 'auto' : 'smooth' })); };
   document.querySelectorAll('[data-act]').forEach(b => b.onclick = () => action(b.dataset.act).catch(() => {}));
   document.querySelectorAll('#toolPalette [data-tool]').forEach(b => b.onclick = () => setTool(b.dataset.tool));
 
@@ -8356,6 +8764,12 @@ function bindControls() {
     toast(S.smartPlacement ? '已开启：生成后自动优化出生点分布' : '已关闭：保留引擎原始出生点布局');
     queuePrefs();
   };
+  const syncLink = () => { const b = $('linkToggle'); b.textContent = `镜像联动：${S.linkMirror ? '开' : '关'}`; b.classList.toggle('active', S.linkMirror); b.setAttribute('aria-pressed', String(S.linkMirror)); };
+  $('linkToggle').onclick = () => {
+    S.linkMirror = !S.linkMirror; syncLink(); queuePrefs();
+    toast(S.linkMirror ? '镜像联动已开启：移动一个出生点时，对称位置的玩家一起移动' : '镜像联动已关闭：只移动选中的出生点（拖动时按住 Shift 可临时联动）', 'info', 3600);
+  };
+  syncLink();
   $('spawnAnalyze').onclick = () => { renderFairness(); $('fairnessReport').classList.remove('flash-box'); void $('fairnessReport').offsetWidth; $('fairnessReport').classList.add('flash-box'); };
   $('spawnUndo').onclick = () => undoSpawn();
   $('spawnRedo').onclick = () => redoSpawn();
@@ -8378,6 +8792,9 @@ function bindControls() {
   const layerBtn = (name, id) => $(id).onclick = () => { S.layers[name] = !S.layers[name]; $(id).classList.toggle('active', S.layers[name]); syncLayerAria(id); scheduleRender(); };
   layerBtn('terrain', 'layerTerrain'); layerBtn('spawns', 'layerSpawns'); layerBtn('resources', 'layerResources'); layerBtn('walls', 'layerWalls'); layerBtn('grid', 'layerGrid'); layerBtn('nearRes', 'layerNearRes');
   $('layerTerritory').onclick = () => setTerritoryLayer(!S.layers.territory);
+  $('layerTiles').onclick = $('tilesBtn').onclick = () => setTilesLayer(!S.layers.tiles);
+  if (S.layers.tiles) setTilesLayer(true, { quiet: true });
+  try { if (!localStorage.getItem('tmx_tiles_seen')) $('tilesBtn').classList.add('is-new'); } catch { }
   $('layerSymmetry').onclick = () => setSymmetryLayer(!S.layers.symmetry); // 3.19.0
   $('layerSpots').onclick = () => setSpotLayer(!S.layers.spots);             // 3.20.0
   $('spawnTune').onclick = () => tuneFairness();                              // 3.20.0
@@ -8487,6 +8904,15 @@ function bindKeyboard() {
       const kbControl = e.target.closest?.('button,a[href],[role="switch"],[role="tab"],summary') && e.target.matches?.(':focus-visible');
       if (kbControl) return;
     }
+      // 3.36.0：方向键 —— 选中出生点时逐格微调（Shift = 5 格），否则平移画布；正在画多边形时 Enter 闭合、Backspace 退回一个顶点
+    const arrow = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[e.key];
+    if (arrow) {
+      if (!S.snapshot || S.locked) return;
+      if (S.selectedSpawn >= 0) { e.preventDefault(); const n = e.shiftKey ? 5 : 1; nudgeSpawn(arrow[0] * n, arrow[1] * n); }
+      else if (e.target === document.body || e.target.closest?.('#mapPanel')) { e.preventDefault(); const d = e.shiftKey ? 200 : 64; stopViewAnim(); S.view.fitted = false; S.view.x -= arrow[1] * d; S.view.y -= arrow[0] * d; scheduleRender(); }
+      return;
+    }
+    if (S.drawingPolygon && (e.key === 'Enter' || e.key === 'Backspace')) { e.preventDefault(); e.key === 'Enter' ? closeDrawingPolygon() : undoPolygonVertex(); return; }
     if (e.key === ' ' && !spaceHeld) { spaceHeld = true; $('map').classList.add('space-pan'); e.preventDefault(); return; }
     const k = e.key.toLowerCase();
     if (k === 'f') fitView(true);
@@ -8507,7 +8933,8 @@ function bindKeyboard() {
     else if (k === 'y') setSymmetryLayer(!S.layers.symmetry); // 3.19.0：对称检查
     else if (k === 'o') tuneFairness();                        // 3.20.0：公平度一键微调
     else if (k === 'k') setSpotLayer(!S.layers.spots);        // 3.20.0：落点热力
-    else if (k === 'x') showCompare();                         // 3.26.0：新旧对比
+    else if (k === 'x') showCompare();
+    else if (k === 'j') setTilesLayer(!S.layers.tiles);                         // 3.26.0：新旧对比
     else if (k === 'v' && e.shiftKey) cycleViewPreset();       // 视图方案：Shift+V 循环（放在 wizard 工具键之前）
     else if (k === 'g' && e.shiftKey) showShapeOverview();     // 3.27.0：形态总览
     else if (k === 'g') showSeedGallery();                     // 3.26.0：形态种子画廊
@@ -8893,5 +9320,5 @@ function applyThemeAnimated(choice, fromEl) {
   }, 240);
 }
 
-if (/[?&]debug\b/.test(location.search)) window.__tmx = { runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, get routeCache() { return routeCache; } };
+if (/[?&]debug\b/.test(location.search)) window.__tmx = { runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, tileScene, renderMap, setTilesLayer, ensureTiles, exportTilesImage, prepareTilePicture, moveSpawn, nudgeSpawn, mirrorMates, wallStateSig, finalizeOnEngine, ProjectStore, newProject, placeResourceAt, removeResourceAt, polygonClickAt, setMode, selectSpawn, buildCandidate, teamOf, candidateTmx, flyToCell, analysisSig, tilesUsable, get routeCache() { return routeCache; } };
 boot();
