@@ -880,10 +880,33 @@ pub fn run_finalize(
     let w = height_map.cols;
 
     let mut id_matrix = Matrix::fill(h, w, 83);
-    let mut items_matrix = state
-        .items_matrix
-        .clone()
-        .unwrap_or_else(|| Matrix::zeros(h, w));
+    /* 3.37.0：items 图层从「只含资源池」重新构建，不再沿用上次完成时写回的 items_matrix。
+     * 旧版 run_finalize 会把墙体 / 悬崖瓦片写回 state.items_matrix，下次完成又从这份图层继续叠加：
+     * 完成地图后擦掉 / 撤销墙体或改动多边形再重新完成，画布上墙已经没了，导出的 TMX 里旧墙瓦片仍在。
+     * 现在按 state.resource_positions 重新写入 3×3 资源池；被当前墙体压住的资源点会从位置 / 分组里移除
+     * （与界面侧「重新完成前清空旧墙并放回资源」的行为一致，且覆盖界面没走那条路径的情况）。 */
+    let mut items_matrix = Matrix::zeros(h, w);
+    {
+        let positions = state.resource_positions.clone();
+        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(positions.len());
+        let mut dropped = false;
+        for &(r, c) in &positions {
+            if r >= h || c >= w || footprint_hits_wall(state, r, c, 1) {
+                dropped = true;
+                continue;
+            }
+            place_resource_pull(&mut items_matrix, r, c);
+            kept.push((r, c));
+        }
+        if dropped {
+            let kept_set: HashSet<(usize, usize)> = kept.iter().copied().collect();
+            state.resource_positions = kept;
+            for group in state.resource_groups.iter_mut() {
+                group.retain(|p| kept_set.contains(p));
+            }
+            state.resource_groups.retain(|g| !g.is_empty());
+        }
+    }
     let units_matrix = state
         .units_matrix
         .clone()

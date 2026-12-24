@@ -1,5 +1,5 @@
 /*
- * 铁锈战争地图生成器 · PC 版桥接（随主版本同步维护，当前 3.36.0）
+ * 铁锈战争地图生成器 · PC 版桥接（随主版本同步维护，当前 3.37.0）
  *
  * Android 与 PC 共用同一份前端（index.html / style.css / app.js / worker.js / wasm-pkg）。
  * 本文件只在 PC 版（Rust + Tauri 2，存在 window.__TAURI__）中生效，Android 上立即返回、不做任何事。
@@ -32,7 +32,9 @@
   /* ---------------------------------------------------------------- 1. Android 桥接兼容层 */
   window.AndroidBridge = {
     setKeepScreenOn() { /* PC 不息屏，无需处理 */ },
-    setSystemBars(_color, lightIcons) { invoke('set_window_theme', { light: !!lightIcons }).catch(() => {}); }
+    // 3.37.0：主题选「跟随系统」时 app.js 会置 window.__tmxFollowSystem，传 light:null 让窗口标题栏跟随系统深浅色；
+    // 其余情况（具体主题 / 昼夜流转）传 true / false 固定为当前解析出的浅 / 深色。
+    setSystemBars(_color, lightIcons) { invoke('set_window_theme', { light: window.__tmxFollowSystem ? null : !!lightIcons }).catch(() => {}); }
   };
 
   /* ---------------------------------------------------------------- 2. 文件保存 */

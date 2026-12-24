@@ -344,10 +344,12 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
     }
 }
 
-/// 标题栏深 / 浅色跟随网页主题（对应 Android 的 setSystemBars）
+/// 标题栏深 / 浅色跟随网页主题（对应 Android 的 setSystemBars）。
+/// 3.37.0：`light = None` 表示「跟随系统」——解除窗口主题固定，之后系统切换深浅色时标题栏自动跟随；
+/// `Some(true)` / `Some(false)` 用于具体主题或昼夜流转，固定为对应的浅 / 深色。
 #[tauri::command]
-fn set_window_theme(window: WebviewWindow, light: bool) {
-    let _ = window.set_theme(Some(if light { Theme::Light } else { Theme::Dark }));
+fn set_window_theme(window: WebviewWindow, light: Option<bool>) {
+    let _ = window.set_theme(light.map(|l| if l { Theme::Light } else { Theme::Dark }));
 }
 
 #[tauri::command]

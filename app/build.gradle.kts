@@ -56,8 +56,9 @@ android {
         // 3.33.0-offline (47) → 3.34.0-offline (48)：出生点 / 矿点落在水面或岩浆上的缺陷修复 + 成图地形真值与落点体检
         // 3.34.0-offline (48) → 3.35.0-offline (49)：修复引擎语法错误并重编译 WASM（3×3 硬约束生效）+ 移除随机性平滑保护 + 手动放置 3×3 校验 + 落点体检不再误迁合法落点
         // 3.35.0-offline (49) → 3.36.0-offline (50)：实景贴图 / 镜像联动 / 方向键微调 + 旧墙残留、清空不可撤销、资源池重叠与读回丢点、编号与队伍错乱等修复（引擎与原生层未改动）
-        versionCode = 50
-        versionName = "3.36.0-offline"
+        // 3.36.0-offline (50) → 3.37.0-offline (51)：引擎侧旧墙清理 + 镜像轨道不重叠 + PC 跟随系统标题栏 + 实景贴图刷新修复
+        versionCode = 51
+        versionName = "3.37.0-offline"
     }
     signingConfigs {
         create("release") {

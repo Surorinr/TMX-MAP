@@ -245,6 +245,63 @@ function layerNamesMatch(a, b, name, rows, cols) {
       ` | Ground不变=${groundSame} Units一致=${ccMatch} Items一致=${poolOk}`);
   } catch (e) { failures++; console.log(`  ✗ 合成注入异常: ${e.message}`); }
 
+  /* ---------- 5. 3.37.0 镜像轨道不重叠：对称轴两侧相邻格不能组成重叠的 3×3 资源池 / 指挥中心 ---------- */
+  try {
+    let pairs = 0, badRes = 0, badCc = 0, badRead = 0;
+    for (let t = 0; t < 20; t++) {
+      const mirror = ['vertical', 'horizontal', 'both', 'diagonal1', 'diagonal2'][t % 5];
+      const r = call('quick_generate', { blueprintXml: bp, width: 120, height: 120, numPlayers: 6, numResources: 16, heightLevels: 7, oceanLevels: 3, mirroring: mirror, tileset: 1 });
+      const s = r.snapshot, res = s.resource_positions, cc = s.cc_positions;
+      for (let i = 0; i < res.length; i++) for (let j = i + 1; j < res.length; j++) { pairs++; if (Math.max(Math.abs(res[i][0] - res[j][0]), Math.abs(res[i][1] - res[j][1])) < 3) badRes++; }
+      for (let i = 0; i < cc.length; i++) for (let j = i + 1; j < cc.length; j++) if (Math.max(Math.abs(cc[i][0] - cc[j][0]), Math.abs(cc[i][1] - cc[j][1])) < 3) badCc++;
+      // TMX 读回：资源池中心瓦片数量必须与快照资源点数一致（重叠时后写的池会覆盖前一个池的中心）
+      const xml = Buffer.from(r.tmx_bytes).toString('utf8'), pool = M.resourcePoolGids(xml), it = layer('Items', xml, 120, 120);
+      if (!pool || !it) { badRead++; continue; }
+      let centers = 0; for (let i = 0; i < it.length; i++) if ((it[i] & 0x1fffffff) === pool[1][1]) centers++;
+      if (centers !== res.length) badRead++;
+    }
+    const ok5 = pairs > 0 && badRes === 0 && badCc === 0 && badRead === 0;
+    if (!ok5) failures++;
+    console.log(`${ok5 ? '  ✓' : '  ✗'} 镜像轨道不重叠（20 组 × 5 种对称）：资源对 ${pairs} 重叠 ${badRes} / 指挥中心重叠 ${badCc} / TMX 读回不一致 ${badRead}`);
+  } catch (e) { failures++; console.log(`  ✗ 镜像轨道检查异常: ${e.message}`); }
+
+  /* ---------- 6. 3.37.0 引擎侧根治旧墙残留：重新完成从「只含资源池」的图层开始 ---------- */
+  try {
+    const r0 = call('quick_generate', { blueprintXml: bp, width: 120, height: 120, numPlayers: 4, numResources: 10, heightLevels: 7, oceanLevels: 3, mirroring: 'none', tileset: 1 });
+    const snap0 = r0.snapshot, hm = snap0.matrices.height_map.data, cols = 120;
+    const it0 = layer('Items', Buffer.from(r0.tmx_bytes).toString('utf8'), 120, 120);
+    // 找一段 12 格连续陆地，且附近没有资源池
+    let pts = null;
+    for (let r = 20; r < 100 && !pts; r++) {
+      let run = [];
+      for (let c = 20; c < 100; c++) {
+        const free = hm[r * cols + c] > 0 && !snap0.resource_positions.some(p => Math.abs(p[0] - r) <= 2 && Math.abs(p[1] - c) <= 2);
+        if (free) run.push([r, c]); else { if (run.length >= 12) { pts = run.slice(0, 12); break; } run = []; }
+      }
+      if (!pts && run.length >= 12) pts = run.slice(0, 12);
+    }
+    if (!pts) throw new Error('找不到 12 格连续陆地');
+    // 画笔大小 2：单格宽的直线会被引擎的墙体清理规则整条去掉（is_wall_isolated_pattern），不会留下墙瓦片
+    call('draw_brush_walls', { points: pts, value: 1, brush_size: 2 });
+    const rf = call('run_finalize', { blueprintXml: bp });
+    const it1 = layer('Items', Buffer.from(rf.tmx_bytes).toString('utf8'), 120, 120);
+    let wallCells = 0; for (let i = 0; i < it1.length; i++) if (it1[i] !== it0[i]) wallCells++;
+    call('clear_brush_walls');
+    const rc = call('run_finalize', { blueprintXml: bp });
+    const it2 = layer('Items', Buffer.from(rc.tmx_bytes).toString('utf8'), 120, 120);
+    let diff = 0; for (let i = 0; i < it2.length; i++) if (it2[i] !== it0[i]) diff++;
+    const ok6a = wallCells > 0 && diff === 0 && rc.snapshot.resource_positions.length === snap0.resource_positions.length;
+    // 墙体压住资源点：资源点必须从快照 / 图层里移除
+    const r3 = call('quick_generate', { blueprintXml: bp, width: 120, height: 120, numPlayers: 4, numResources: 10, heightLevels: 7, oceanLevels: 3, mirroring: 'none', tileset: 1 });
+    const victim = r3.snapshot.resource_positions[0];
+    call('draw_brush_walls', { points: [[victim[0], victim[1]]], value: 1, brush_size: 2 });
+    const r3f = call('run_finalize', { blueprintXml: bp });
+    const dropped = !r3f.snapshot.resource_positions.some(p => p[0] === victim[0] && p[1] === victim[1]) && r3f.snapshot.resource_positions.length === r3.snapshot.resource_positions.length - 1;
+    const ok6 = ok6a && dropped;
+    if (!ok6) failures++;
+    console.log(`${ok6 ? '  ✓' : '  ✗'} 引擎侧旧墙清理：画墙后新增瓦片 ${wallCells} → 清空并重新完成后与原始 Items 差异 ${diff}，资源 ${snap0.resource_positions.length}→${rc.snapshot.resource_positions.length}；墙体压住资源点后已移除=${dropped}`);
+  } catch (e) { failures++; console.log(`  ✗ 引擎侧旧墙清理异常: ${e.message}`); }
+
   console.log(`\n合计：修复前不合格落点 ${totalBefore}，修复后 ${totalAfter}，失败 ${failures} 项`);
   if (failures || totalAfter) process.exit(1);
   console.log('placement-ground-test: PASSED');

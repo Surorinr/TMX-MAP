@@ -1,5 +1,8 @@
 /*
  * 铁锈战争地图生成器 · TMX MapForge Offline
+ * 版本 3.37.0 —— 引擎侧根治旧墙残留（完成地图从只含资源池的图层重建、墙体压住的资源点移除）与镜像轨道重叠
+ *              （对称轴两侧相邻格不再生成重叠的资源池 / 指挥中心）；PC 版「跟随系统」标题栏跟随系统深浅色；
+ *              修复出生点写回后实景贴图不刷新、镜像批量放置漏传镜像模式、补位出生点间距判定单位错误；跨平台版本滚动。
  * 版本 3.36.0 —— 新增实景贴图（tile-view.js：用 TMX 自带贴图显示游戏内画面，可导出大图）、镜像联动移动、方向键微调、多边形逐点撤销、
  *              随机资源点单独删除；修复重新完成后旧墙瓦片残留、清空墙体无法撤销、近家资源池重叠与 TMX 读回丢点、
  *              出生点编号 / 队伍被打乱、自由混战路线不可用、图层延迟刷新等缺陷；跨平台版本滚动。
@@ -112,8 +115,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.36.0';
-const PROJECT_FORMAT = 3360; // 3.36.0：项目载荷结构不变；3.35.0：WASM 引擎重编译 + 落点体检精确化（项目载荷结构不变，旧项目照常读取）
+const APP_VERSION = '3.37.0';
+const PROJECT_FORMAT = 3370; // 3.37.0：引擎旧墙清理 / 镜像轨道不重叠 / PC 跟随系统 / 实景刷新（项目载荷结构不变，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -1665,7 +1668,9 @@ function applySpawnPolicy(s, action) {
 function rehomeSpawns(s, list) {
   const [rows, cols] = dimsOf(s), teams = list.map((p, i) => teamOf(p, i)), sep = Math.max(3, Math.min(rows, cols) * 0.04);
   const out = list.map(p => spawnCellValid(s, p[0], p[1]) ? [p[0], p[1]] : null);
-  const free = (r, c) => out.every(q => !q || dist2(q, [r, c]) >= sep);
+  // 3.37.0 修复：sep 是线性距离，旧版拿它与 dist2（平方距离）比较，实际允许的最小间距只有 √sep（160 图约 2.5 格），
+  // 补位出生点可能贴到其他出生点旁边。统一用 Math.hypot 与 sep 比较，和落点体检保持一致。
+  const free = (r, c) => out.every(q => !q || Math.hypot(q[0] - r, q[1] - c) >= sep);
   list.forEach((p, i) => { if (!out[i]) out[i] = nearestValidCell(s, p[0], p[1], 14, (r, c) => spawnCellValid(s, r, c) && free(r, c)); });
   if (out.some(q => !q)) {
     const kept = out.filter(Boolean), extra = placeSpawns(s, list.length, s.meta?.mirroring || $('mirror').value, kept).slice(kept.length);
@@ -1698,7 +1703,9 @@ function mirrorBatches(points, mode, rows, cols) {
     const spread = [...orbit.values()].every((a, i, all) => all.every((b, j) => i === j || Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) > 8));
     const whole = orbit.size > 1 && spread && [...orbit.keys()].every(k => left.has(k));
     for (const k of whole ? orbit.keys() : [keyOf(p)]) left.delete(k);
-    out.push({ row: p[0], col: p[1], mirrored: whole });
+    // 3.37.0：显式带上镜像模式。旧版不带 mirroring，引擎沿用自己的 state.mirroring：
+    // 用户改过对称下拉框 / 手动放置资源点后两者可能不一致，镜像点会被放到错误位置。
+    out.push({ row: p[0], col: p[1], mirrored: whole, mirroring: mode || 'none' });
   }
   return out;
 }
@@ -4248,6 +4255,9 @@ async function syncTmxUnitsNow() {
   if (S.lastTmx !== src) return; // 期间 TMX 已被新地图替换：旧结果作废，新地图保持 dirty，由下一次写回处理
   S.lastTmx = r.tmx;
   S.unitsDirty = currentSpawns().map(keyOf).join(';') !== sig;
+  // 3.37.0 修复：出生点写回后 TMX 已换成新字节（含起始建造者等 Units 变化），通知实景贴图重新读取 / 重绘；
+  // 旧版不排帧，实景图层会一直显示写回前的旧单位，直到用户下一次操作触发重绘。
+  if (S.layers.tiles) scheduleRender();
   if (r.extended) updateSpawnUI(); // 3.20.0 修复：瓦片集扩展后槽位 / GID 变了，列表要按新映射重绘（否则 51 号之后仍显示旧提示）
   // 旧实现在缺少 Units 图层时静默丢弃出生点修改，现在明确提示
   if (r.missing && spawns.length) toast('该 TMX 没有 Units 图层，出生点修改无法写入导出文件（地形照常导出）', 'warn', 5200);
@@ -7063,6 +7073,12 @@ function applyTheme(choice, announce = false, persist = announce, renderNow = fa
     canvasBg = cssVar('--canvas-bg') || '#050b14';
     canvasClear = !!t.fx;
     themeVisualInitialized = true;
+  }
+  /* 3.37.0：PC 版「跟随系统」——告诉桥接当前是否跟随系统，桥接据此让窗口标题栏跟随系统深浅色
+   * （旧版每次都把窗口主题固定成解析后的浅 / 深色，之后系统切换深浅色时标题栏不再跟随）。
+   * 选「跟随系统」但解析结果与当前外观相同时 visualChanged 为 false，也必须通知桥接解除固定。 */
+  if (choice === 'system' || visualChanged) {
+    window.__tmxFollowSystem = choice === 'system';
     try { window.AndroidBridge?.setSystemBars?.(t.bar, t.tone === 'light'); } catch { /* 旧版桥接 */ }
   }
   if (persist) try { choice === 'system' ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, choice); } catch { /* ignore */ }
@@ -9320,5 +9336,5 @@ function applyThemeAnimated(choice, fromEl) {
   }, 240);
 }
 
-if (/[?&]debug\b/.test(location.search)) window.__tmx = { runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, tileScene, renderMap, setTilesLayer, ensureTiles, exportTilesImage, prepareTilePicture, moveSpawn, nudgeSpawn, mirrorMates, wallStateSig, finalizeOnEngine, ProjectStore, newProject, placeResourceAt, removeResourceAt, polygonClickAt, setMode, selectSpawn, buildCandidate, teamOf, candidateTmx, flyToCell, analysisSig, tilesUsable, get routeCache() { return routeCache; } };
+if (/[?&]debug\b/.test(location.search)) window.__tmx = { runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, tileScene, renderMap, setTilesLayer, ensureTiles, exportTilesImage, prepareTilePicture, moveSpawn, nudgeSpawn, mirrorMates, wallStateSig, finalizeOnEngine, ProjectStore, newProject, placeResourceAt, removeResourceAt, polygonClickAt, setMode, selectSpawn, buildCandidate, teamOf, candidateTmx, flyToCell, analysisSig, tilesUsable, mirrorBatches, rehomeSpawns, get routeCache() { return routeCache; } };
 boot();

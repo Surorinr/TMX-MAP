@@ -63,8 +63,8 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.36.0 / 项目格式 3360', app.includes("const APP_VERSION = '3.36.0'") && app.includes('const PROJECT_FORMAT = 3360'));
-  check('3.36.0 Worker / PC 桥接标注已同步', worker.includes('3.36.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.36.0'));
+  check('前端版本为 v3.37.0 / 项目格式 3370', app.includes("const APP_VERSION = '3.37.0'") && app.includes('const PROJECT_FORMAT = 3370'));
+  check('3.37.0 Worker / PC 桥接标注已同步', worker.includes('3.37.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.37.0'));
   check('3.36.0 实景贴图渲染器：脚本先于 app.js 加载、五份蓝图的瓦片集都有内嵌贴图、图层 / 样式 / 命令齐全', await (async () => {
     const tv = await readFile(resolve(ROOT, 'tile-view.js'), 'utf8');
     const bpOk = await Promise.all([1, 2, 3, 4, 5].map(async i => {
@@ -75,6 +75,20 @@ try {
       && ['readTilesets', 'loadTilesets', 'class Scene', 'coverage()'].every(k => tv.includes(k))
       && ['id="layerTiles"', 'id="tilesBtn"', 'id="linkToggle"', 'data-vp="real"', 'value="tiles"'].every(k => html.includes(k))
       && ['async function ensureTiles', 'function setTilesLayer', 'async function exportTilesImage', "id: 'tilespng'"].every(k => app.includes(k));
+  })());
+  check('3.37.0 引擎旧墙清理 + 镜像轨道不重叠 + PC 跟随系统 + 实景刷新 / 补位间距 / 镜像批量参数', await (async () => {
+    const rs1 = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/algorithms/placement.rs'), 'utf8');
+    const rs2 = await readFile(resolve(PROJECT_ROOT, 'original-rust-map-gen/src/pipeline.rs'), 'utf8');
+    const desktopRs = await readFile(resolve(PROJECT_ROOT, 'desktop/src/main.rs'), 'utf8');
+    const bridge = await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8');
+    const wasm = await readFile(resolve(ROOT, 'wasm-pkg/rust_map_gen_bg.wasm'));
+    return ['fn overlaps_any(p: (usize, usize), selected: &[(usize, usize)], min_cheb: usize) -> bool', 'fn orbit_ok(orbit: &[(usize, usize)], min_cheb: usize) -> bool',
+        'if orbit_ok(&orbit, 3) {', 'if !orbit_ok(orbit, 3) { continue; }', 'if !used.contains(&p) && !overlaps_any(p, &selected, 3) {'].every(k => rs1.includes(k))
+      && ['let mut items_matrix = Matrix::zeros(h, w);', 'if r >= h || c >= w || footprint_hits_wall(state, r, c, 1) {', 'place_resource_pull(&mut items_matrix, r, c);'].every(k => rs2.includes(k))
+      && desktopRs.includes('fn set_window_theme(window: WebviewWindow, light: Option<bool>)') && desktopRs.includes('window.set_theme(light.map(|l| if l { Theme::Light } else { Theme::Dark }))')
+      && bridge.includes('window.__tmxFollowSystem ? null : !!lightIcons')
+      && ['window.__tmxFollowSystem = choice === \'system\';', 'mirrored: whole, mirroring: mode || \'none\'', 'Math.hypot(q[0] - r, q[1] - c) >= sep', 'if (S.layers.tiles) scheduleRender();'].every(k => app.includes(k))
+      && wasm.length > 570000;
   })());
   check('3.36.0 缺陷修复锚点（旧墙残留 / 清空可撤销 / 资源读回 / 编号与队伍保持 / 混战路线 / 图层刷新）',
     ['async function finalizeOnEngine', 'function wallStateSig', 'async function stepBrush', 'function rehomeSpawns', 'function carryTeams', 'function manualTeam', 'async function syncSpawnsToEngine', 'const centers = Uint8Array.from(itemsRaw', 'taken.every(', 'if (!terrTimer) terrTimer', 'if (!routeTimer)', 'if (!symTimer)', '(a?.ffa && a.n >= 2)', 'function stopViewAnim'].every(k => app.includes(k))
@@ -151,7 +165,7 @@ try {
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 50') && gradleConfig.includes('versionName = "3.36.0-offline"') && cargoConfig.includes('version = "3.36.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.36.0"') && tauriConfig.includes('"version": "3.36.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 51') && gradleConfig.includes('versionName = "3.37.0-offline"') && cargoConfig.includes('version = "3.37.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.37.0"') && tauriConfig.includes('"version": "3.37.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';

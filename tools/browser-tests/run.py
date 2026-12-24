@@ -4,7 +4,8 @@ TMX MapForge Offline · 真实浏览器回归测试（3.14.0 新增，3.15.0 扩
 3.17.0 扩充第 11 节：第十五轮审查修复 + 配方码 / 实时体检徽章 / 触屏放大镜 / 专注模式 / 视图截图；3.28.0 扩充第 16 节主题快速连切回归；
 3.31.0 扩充第 17 节可调海岸线网格编辑器；3.32.0 扩充第 18 节起始建造者；3.33.0 扩充第 19 节网格编辑器修复 / 多语言 / 手机布局 / 50+ 人边界；
 3.35.0 扩充第 20 节 WASM 引擎重编译 / 落点体检不误迁合法落点 / 同种子地形确定性；
-3.36.0 扩充第 21 节 旧墙残留 / 清空可撤销 / 资源读回 / 编号与队伍保持 / 实景贴图 / 镜像联动等）
+3.36.0 扩充第 21 节 旧墙残留 / 清空可撤销 / 资源读回 / 编号与队伍保持 / 实景贴图 / 镜像联动等；
+3.37.0 扩充第 22 节 补位间距 / 镜像批量参数 / PC 跟随系统标记）
 
 用 Playwright + Chromium 加载 assets 目录里的真实前端，点击真实按钮、跑真实的 WASM 引擎，
 断言 3.14.0 修复的缺陷与新增功能。与 tools/smoke-test.mjs（只检查静态资源）互补。
@@ -1092,6 +1093,27 @@ async def sec21(b, base):
     check('21s 手机宽度：实景按钮可用，工具条不越界、页面不横向滚动', all(r) and not pg.errors, f'{r} {pg.errors[:2]}')
     await pg.context.close()
 
+async def sec22(b, base):
+    # —— 22. 3.37.0：补位间距 / 镜像批量参数 / PC 跟随系统标记 ——
+    pg = await new_page(b, base); await pg.click('#animToggle')
+    # 22a 补位出生点与其它出生点保持真实距离（sep 是线性距离；旧版误与平方距离 dist2 比较，实际只要求 √sep）
+    r = await pg.evaluate("""()=>{const T=__tmx,S=T.S;const keep=new Map(S.teamOverrides);
+      const rows=160,cols=160,data=new Int32Array(rows*cols).fill(1);for(let r=19;r<=21;r++)for(let c=19;c<=21;c++)data[r*cols+c]=0;
+      const s={meta:{height:rows,width:cols,mirroring:'none',hill_drawing_mode:'brush'},matrices:{height_map:{shape:[rows,cols],data}}};
+      const out=T.rehomeSpawns(s,[[20,20],[17,22]]);S.teamOverrides=keep;
+      const d=out.length===2?Math.hypot(out[0][0]-out[1][0],out[0][1]-out[1][1]):0;
+      return {n:out.length,first:out[0],second:out[1],ok:out.length===2&&T.spawnCellValid(s,out[0][0],out[0][1])&&d>=6.4-1e-6,d:Math.round(d*100)/100}}""")
+    check('22a 补位出生点与其它出生点保持 sep 距离（修复：旧版把线性距离与平方距离比较）', r['ok'], str(r))
+    # 22b 镜像批量放置显式携带镜像模式；镜像点位于对称轴相邻格时不整组镜像（拆成逐个放置）
+    r = await pg.evaluate("""()=>{const T=__tmx;const jobs=T.mirrorBatches([[10,10],[10,109],[10,59],[10,60]],'vertical',120,120);
+      return {modes:jobs.map(j=>j.mirroring),whole:jobs.map(j=>j.mirrored),n:jobs.length}}""")
+    check('22b 镜像批量放置每项都带镜像模式，轴两侧相邻格不整组镜像', r['modes'] == ['vertical'] * 3 and r['whole'] == [True, False, False], str(r))
+    # 22c PC 版「跟随系统」标记：选跟随系统置 true，选具体主题 / 昼夜流转置 false
+    r = await pg.evaluate("""()=>{const T=__tmx;T.applyTheme('system',true);const a=window.__tmxFollowSystem;T.applyTheme('dark',true);const b=window.__tmxFollowSystem;T.applyTheme('cycle',true);const c=window.__tmxFollowSystem;T.applyTheme('dark',true);return [a,b,c]}""")
+    check('22c 主题选「跟随系统」时通知桥接解除窗口主题固定，具体主题 / 昼夜流转固定为对应深浅色', r == [True, False, False], str(r))
+    check('3.37.0 测试过程无页面错误', not pg.errors, str(pg.errors[:3]))
+    await pg.context.close()
+
 async def main():
     srv = serve(); base = f'http://127.0.0.1:{srv.server_address[1]}/index.html?debug'
     async with async_playwright() as p:
@@ -1100,6 +1122,9 @@ async def main():
         launch_opts = {'args': ['--no-sandbox']}
         if browser_exe: launch_opts['executable_path'] = browser_exe
         b = await p.chromium.launch(**launch_opts)
+        if os.environ.get('ONLY') == '22':
+            await sec22(b, base); await b.close(); srv.shutdown()
+            print('SECTION 22 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
         if os.environ.get('ONLY') == '21':
             await sec21(b, base); await b.close(); srv.shutdown()
             print('SECTION 21 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
@@ -1364,6 +1389,7 @@ async def main():
         await sec19(b, base)
         await sec20(b, base)
         await sec21(b, base)
+        await sec22(b, base)
         await b.close()
     srv.shutdown()
     print('\nALL BROWSER TESTS PASSED' if not FAILED else f'\nBROWSER TESTS FAILED ({len(FAILED)}): {FAILED}')

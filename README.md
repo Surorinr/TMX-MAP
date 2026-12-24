@@ -8,15 +8,29 @@
 
 ---
 
-**版本：3.36.0**（Android：`3.36.0-offline` / versionCode **50**　｜　PC：`3.36.0`）　｜　上一版本：3.35.0（versionCode 49）
+**版本：3.37.0**（Android：`3.37.0-offline` / versionCode **51**　｜　PC：`3.37.0`）　｜　上一版本：3.36.0（versionCode 50）
 
-> **3.36.0 本轮更新摘要：实景贴图 · 镜像联动与方向键微调 · 旧墙残留等 20 余处缺陷修复**
+> **3.37.0 本轮更新摘要：引擎侧根治旧墙残留 · 镜像轨道不重叠 · PC 版「跟随系统」· 实景贴图刷新修复**
+>
+> - **引擎侧根治旧墙残留**：`run_finalize` 改为从「只含资源池」的 items 图层重新构建，不再沿用上次完成时写回的旧墙体瓦片；被当前墙体压住的资源点同步从位置 / 分组移除。3.36.0 的界面侧清空重放方案仍保留，引擎修复同时覆盖界面没走那条路径的情况（例如重跑海岸线 / 高度后再次完成）。
+> - **修复镜像轨道重叠**：`add_resource_pulls` / `add_command_centers` 的对称轨道现在检查轨道内两两间距（Chebyshev ≥ 3）且兜底也不允许 3×3 footprint 重叠；对称轴两侧相邻格不再组成重叠的资源池 / 指挥中心（3.36.0 浏览器回归 21a 因此失败：资源池叠在一起、TMX 读回少一个点）。
+> - **PC 版「跟随系统」**：`set_window_theme` 参数改为 `Option<bool>`，选「跟随系统」时传 `None` 解除窗口主题固定，系统切换深浅色时标题栏自动跟随；具体主题 / 昼夜流转仍固定为对应深浅色。
+> - **实景贴图刷新**：出生点写回 TMX（`syncTmxUnitsNow`）后通知实景图层重新读取 / 重绘（3.36.0 浏览器回归 21m 因此失败：写回后实景仍是旧单位）；旧版需等用户下一次操作才刷新。
+> - **补位出生点间距**：`rehomeSpawns` 用 `Math.hypot` 与 sep 比较（旧版把线性距离与平方距离 `dist2` 比较，实际只要求 √sep）；镜像批量放置（`mirrorBatches`）每项显式携带镜像模式，避免引擎沿用旧 `state.mirroring` 把镜像点放到错误位置。
+> - **回归**：`placement-ground-test.js` 新增「镜像轨道不重叠（20 组 × 5 种对称）」与「引擎侧旧墙清理（含墙体压住资源点）」两节；浏览器回归新增第 22 节（补位间距 / 镜像批量参数 / PC 跟随系统标记）。全量浏览器回归 204 项通过。
+> - **版本**：Android `3.37.0-offline` / versionCode `51`，PC `3.37.0`，前端项目记录版本 `3370`；项目 / 配方码格式不变，WASM 重新编译（576,138 字节）。
+>
+> 完整实现与验证见下方「3.37.0 更新说明」。上一版本保留在「3.36.0 更新说明」。
+
+---
+
+> **3.36.0 更新摘要：实景贴图 · 镜像联动与方向键微调 · 旧墙残留等 20 余处缺陷修复**
 >
 > - **实景贴图（新）**：用 TMX 自带的贴图把画布画成游戏里的样子（`J` 或画布右侧按钮），打开时从中央向外擦亮；小地图、海报可用实景样式，命令面板可导出整张实景大图（最长边 4096）。
 > - **编辑增强（新）**：镜像联动移动出生点、方向键逐格微调、画多边形时逐点撤销 / Enter 闭合、随机资源点可以只删一个、清空墙体可以撤销。
 > - **导出正确性修复**：完成地图后再擦掉的墙，重新导出时旧墙瓦片不再残留；近家资源池不再互相重叠；保存后恢复 / 导入不再丢失资源点；择优候选包的建造者按候选自己的地形落点。
 > - **编号与队伍修复**：随机资源不再挤走出生点；玩家编号、手动队伍在微调 / 搬家 / 重新完成后保持不变；自由混战切回两队不再出现 `P4` 队伍和 `NaN`。
-> - **版本**：Android `3.36.0-offline` / versionCode `50`，PC `3.36.0`，前端项目记录版本 `3360`；项目文件与配方码格式不变，旧项目、旧配方码照常使用。**引擎 WASM、Kotlin 与 Rust 原生代码本轮没有改动。**
+> - **版本**：Android `3.36.0-offline` / versionCode `50`，PC `3.36.0`，前端项目记录版本 `3360`；项目文件与配方码格式不变，旧项目、旧配方码照常使用。**引擎 WASM、Kotlin 与 Rust 原生代码本轮没有改动**（引擎侧旧墙清理与 PC 跟随系统已在 3.37.0 完成）。
 >
 > 完整实现与验证见下方「3.36.0 更新说明」。上一版本保留在「3.35.0 更新说明」。
 
@@ -109,6 +123,57 @@
 
 ---
 
+## 3.37.0 更新说明
+
+本轮在 3.36.0 基础上做全量审查并重新编译 WASM / Android / PC：修复引擎侧旧墙残留与镜像轨道重叠两处根源缺陷，补上 PC 版「跟随系统」标题栏，修正实景贴图刷新与两处 JS 细节；项目文件、TMX 数据结构与配方码格式均不变。
+
+### 一、发现并修复的问题
+
+1. **旧墙残留的引擎根源（3.36.0 已知未改）**：`run_finalize` 之前克隆上次完成时写回的 `state.items_matrix` 作为起点，墙体 / 悬崖瓦片混在图层里；完成后再擦墙 / 撤销 / 改多边形重新完成，旧墙仍在（界面侧 3.36.0 的「清空并放回资源」只覆盖了走那条路径的操作；重跑海岸线 / 高度等会清掉界面记录却保留引擎 items 图层）。现在 `run_finalize` 从 `state.resource_positions` 重建只含 3×3 资源池的 items 图层，被当前墙体压住的资源点同步从 `resource_positions` / `resource_groups` 移除（提示「资源点被新画的墙体压住，已移除」），与界面侧行为一致且覆盖所有入口。
+2. **镜像轨道内部重叠（浏览器回归 21a 失败）**：`add_resource_pulls` / `add_command_centers` 构建对称轨道时只检查候选点与已选点的间距，没有检查同一轨道内镜像点之间的距离。垂直 / 水平对称轴两侧相邻的 `(r,c)` 与 `(r,c+1)` 会组成 2 点轨道一起放下，两个 3×3 资源池（或指挥中心）重叠：实测 120×120、垂直对称、12 随机资源 + 每点 10 个近家资源时出现中心相距 1 格的资源对，TMX 读回 64 个只剩 63 个。现在轨道内任意两点 Chebyshev < 3 时跳过该轨道（由后续逐个补位仍按最小间距挑选一侧），最后兜底也不再允许 3×3 footprint 重叠。
+3. **PC 版「跟随系统」固定窗口主题（3.36.0 已知未改）**：`set_window_theme(light: bool)` 每次都把窗口主题固定为当前解析出的浅 / 深色，之后系统切换深浅色标题栏不再跟随。现在参数改为 `Option<bool>`：`light: None` 表示跟随系统（`window.set_theme(None)`）；`app.js` 在主题为「跟随系统」时置 `window.__tmxFollowSystem`，`desktop-bridge.js` 据此传 `null`。选「跟随系统」但解析外观与当前一致（`visualChanged` 为 false）时也会通知桥接解除固定；具体主题 / 昼夜流转仍固定为对应深浅色。
+4. **实景贴图写回后不刷新（浏览器回归 21m 失败）**：`syncTmxUnitsNow` 把出生点写回 TMX（含起始建造者等 Units 变化）后没有排帧，实景图层继续显示写回前的旧单位，要等用户下一次操作才更新。现在写回后若实景图层开启即 `scheduleRender()`，场景只更新变化的块、不重画地形。
+5. **补位出生点间距判定单位错误**：`rehomeSpawns` 的 `sep` 是线性距离（`max(3, 短边×0.04)`），旧版却用 `dist2`（平方距离）与它比较，实际只要求 √sep；160 图实测补位出生点可能只隔 2.5 格。现在统一用 `Math.hypot(...) >= sep`，与落点体检一致。
+6. **镜像批量放置漏传镜像模式**：`mirrorBatches` 生成的 `place_cc_manual` / `place_resource_manual` 请求不带 `mirroring`，引擎沿用自己的 `state.mirroring`；用户改过对称下拉框或手动放置资源点后两者可能不一致，镜像点会被放到错误位置。现在每个请求显式携带快照的镜像模式。
+
+### 二、实现细节
+
+| 文件 | 修改 | 目的 |
+|---|---|---|
+| `original-rust-map-gen/src/pipeline.rs` | `run_finalize` 从 `resource_positions` 重建 items 图层；被当前墙体压住的资源点从位置 / 分组移除 | 引擎侧根治旧墙残留，覆盖界面未记录的情况 |
+| `original-rust-map-gen/src/algorithms/placement.rs` | 新增 `orbit_ok` / `overlaps_any`；`add_resource_pulls` / `add_command_centers` 校验轨道内间距与兜底不重叠 | 对称轴两侧相邻格不再生成重叠的资源池 / 指挥中心 |
+| `app/src/main/assets/wasm-pkg/*` | 重新编译生成（wasm-bindgen 0.2.114，`rust_map_gen_bg.wasm` 576,138 字节） | 上述引擎修复生效 |
+| `desktop/src/main.rs` | `set_window_theme(window, light: Option<bool>)` | PC 版「跟随系统」解除窗口主题固定 |
+| `app/src/main/assets/desktop-bridge.js` | `setSystemBars` 按 `window.__tmxFollowSystem` 传 `light: null / true / false` | 桥接跟随系统状态 |
+| `app/src/main/assets/app.js` | `applyTheme` 维护 `window.__tmxFollowSystem` 并在「跟随系统」时也通知桥接；`syncTmxUnitsNow` 写回后通知实景刷新；`rehomeSpawns` 用 `Math.hypot`；`mirrorBatches` 请求带 `mirroring`；版本号 / 注释滚动；调试接口导出 `mirrorBatches` / `rehomeSpawns` | 修复上述 3–6 |
+| `tools/placement-ground-test.js` | 新增第 5 节「镜像轨道不重叠」（20 组 × 5 种对称 + TMX 读回中心计数）与第 6 节「引擎侧旧墙清理」（画墙 → 清空重新完成后 Items 逐格还原、墙体压住资源点后移除） | 把引擎修复固化为回归 |
+| `tools/browser-tests/run.py` | 新增第 22 节（3 项）：补位间距 / 镜像批量参数 / PC 跟随系统标记；`ONLY=22` | 端到端覆盖本轮修复 |
+| `tools/smoke-test.mjs` | 版本锚点升级到 3.37.0 / versionCode 51 / PROJECT_FORMAT 3370；新增 3.37.0 引擎 / 桌面 / 前端锚点 | 防止版本滚动遗漏 |
+| 版本相关 | `app.js` / `app/build.gradle.kts` / `desktop/Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `worker.js` / `desktop-bridge.js` | 跨端版本一致 |
+| `tools/near-res-tests/extracted.js` | 由 `extract.js` 重新生成 | 与 app.js 保持同步 |
+
+### 三、兼容性与行为边界
+
+- **旧数据**：项目文件、偏好、参数方案、配方码格式均不变（`PROJECT_FORMAT = 3370` 仅版本标记），3.36.0 及更早的项目 / 配方码照常读取。
+- **对称资源点**：靠近对称轴、无法同时保持镜像且不重叠的候选现在只放一侧（由逐个补位挑选），不再生成叠在一起的两个池；总数量不变。
+- **墙体压住资源点**：引擎完成地图时会移除被当前墙体压住的资源点（界面侧 3.36.0 已有的提示与行为在引擎侧也生效）。
+- **PC 标题栏**：主题为「跟随系统」时标题栏跟随系统深浅色；选具体主题或昼夜流转时按当前解析结果固定。
+
+### 四、本轮验证与构建
+
+| 检查 | 本轮执行结果 |
+|---|---|
+| `node --check`（app.js / worker.js / desktop-bridge.js / i18n.js / shape-worker.js / terrain-shapes.js / tile-view.js / smoke-test.mjs / placement-ground-test.js）、`python -m py_compile tools/browser-tests/run.py` | **通过** |
+| `node tools/smoke-test.mjs` | **通过**：含 3.37.0 版本 / 引擎旧墙清理 / 镜像轨道 / PC 跟随系统 / 实景刷新 / 补位间距锚点 |
+| `node tools/placement-ground-test.js` | **通过**：9 组场景 + 合成注入 + 镜像轨道不重叠（20 组 × 5 种对称，2400 资源对重叠 0、TMX 读回不一致 0）+ 引擎侧旧墙清理（新增瓦片 39 → 清空后差异 0；墙体压住资源点已移除） |
+| `node tools/land-ratio-test.js` / `shape-sweep.js` / `preview-consistency-test.js` / `near-res-tests/run_all.js` | **通过**：225 组比例 + 270 组镜像（failures=0）/ 1080 组形态（bad=0）/ 14 组预览一致性 / 全部近家资源测试 |
+| Playwright 全量浏览器回归（第 1～22 节） | **通过**：204 项检查全部通过（含修复的 21a / 21m 与新增第 22 节） |
+| WASM 重编译（`cargo build --target wasm32-unknown-unknown --release` + `wasm-bindgen --target web`） | **通过**：576,138 字节 |
+| Android `assembleRelease` + `assembleDebug`（JDK 17） | **通过**：`app-release.apk`（已签名）/ `app-debug.apk` |
+| PC `cargo build --release` + `cargo tauri build` | **通过**：`tmx-mapforge.exe` / NSIS 安装包 / MSI 安装包 |
+
+---
+
 ## 3.36.0 更新说明
 
 本轮通读了 `app.js`（去注释约 7800 行）、三个 Worker / 桥接脚本、Android 宿主与 PC 宿主，以及 Rust 引擎中与画笔、资源、完成地图相关的部分；`terrain-shapes.js` 与 `style.css` 没有逐行审，靠现有测试把关。疑似缺陷先在真实浏览器或真实 WASM 上复现，再修改，再写成回归用例。
@@ -178,8 +243,8 @@
 - 从本版起重新生成的近家资源会避开重叠，因此同一配方码的近家资源位置可能与旧版不同；地形不受影响。
 - 清除旧墙需要逐组放回资源点，引擎每次调用都回传整张快照：160×160 每组约 50ms，1000×1000 约 0.5 秒。只在完成后又改过墙体时发生，过程有进度、可取消。
 - **已知未改（需要改 Rust / 重编译，本轮环境没有工具链）**：
-  - 引擎侧根治旧墙残留：`run_finalize` 应从只含资源池的图层开始，而不是从写入过墙体的 `state.items_matrix` 开始。
-  - PC 版「跟随系统」：`set_window_theme` 会固定窗口主题，之后系统切换深浅色可能不再生效。建议把参数改为 `Option<bool>`，跟随系统时传 `None`。这是读代码得出的推断，没有实机验证。
+  - 引擎侧根治旧墙残留：`run_finalize` 应从只含资源池的图层开始，而不是从写入过墙体的 `state.items_matrix` 开始。（已在 3.37.0 完成并重编译 WASM）
+  - PC 版「跟随系统」：`set_window_theme` 会固定窗口主题，之后系统切换深浅色可能不再生效。建议把参数改为 `Option<bool>`，跟随系统时传 `None`。这是读代码得出的推断，没有实机验证。（已在 3.37.0 完成）
 
 ### 五、本轮验证
 

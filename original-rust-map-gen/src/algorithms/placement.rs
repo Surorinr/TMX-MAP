@@ -269,7 +269,12 @@ pub(crate) fn add_resource_pulls(
         for &p in &orbit {
             seen.insert(p);
         }
-        candidates.push(orbit);
+        // 3.37.0：轨道内部也必须互不重叠。旧版只检查候选点与「已选点」的间距，没检查同一轨道内的镜像点：
+        // 垂直对称轴两侧相邻的 (r, c) 与 (r, c+1) 会组成 2 点轨道一起放下，两个 3×3 资源池重叠，
+        // 导出的 TMX 读回时只剩一个资源点。这种轨道跳过，由后面的逐个补位（仍保持最小间距）挑选一侧。
+        if orbit_ok(&orbit, 3) {
+            candidates.push(orbit);
+        }
     }
 
     // Prefer pools on preferred land; add a random shuffle so layouts vary
@@ -324,7 +329,8 @@ pub(crate) fn add_resource_pulls(
             if selected.len() >= requested {
                 break;
             }
-            if !used.contains(&p) {
+            // 最后兜底也不允许 3×3 footprint 重叠（Chebyshev < 3）；重叠的资源池在游戏与 TMX 读回里都会丢一个
+            if !used.contains(&p) && !overlaps_any(p, &selected, 3) {
                 selected.push(p);
                 used.insert(p);
             }
@@ -454,6 +460,8 @@ pub(crate) fn add_command_centers(
     for orbit in &candidates {
         if selected.len() >= requested || selected.len() + orbit.len() > requested { continue; }
         if orbit.iter().any(|p| used.contains(p)) { continue; }
+        // 3.37.0：轨道内镜像点同样不能重叠（对称轴两侧相邻格会组成 2 点轨道，两个指挥中心叠在一起）
+        if !orbit_ok(orbit, 3) { continue; }
         if orbit.iter().any(|&p| selected.iter().any(|&q| euclidean_distance(q,p) < min_distance)) { continue; }
         for &p in orbit { selected.push(p); used.insert(p); }
     }
@@ -471,6 +479,7 @@ pub(crate) fn add_command_centers(
     if selected.len() < requested {
         for &(r,c) in &base {
             if selected.len() >= requested || used.contains(&(r,c)) { continue; }
+            if overlaps_any((r,c), &selected, 3) { continue; } // 3.37.0：再挤也不能让两个 3×3 指挥中心重叠
             selected.push((r,c)); used.insert((r,c));
         }
     }
@@ -572,6 +581,25 @@ fn euclidean_distance(a: (usize, usize), b: (usize, usize)) -> f64 {
     let dr = a.0 as f64 - b.0 as f64;
     let dc = a.1 as f64 - b.1 as f64;
     (dr * dr + dc * dc).sqrt()
+}
+
+/// 3.37.0：两点切比雪夫距离是否小于 `min_cheb`（用于保证 3×3 footprint 不重叠：min_cheb = 3）。
+fn overlaps_any(p: (usize, usize), selected: &[(usize, usize)], min_cheb: usize) -> bool {
+    selected
+        .iter()
+        .any(|&q| p.0.abs_diff(q.0).max(p.1.abs_diff(q.1)) < min_cheb)
+}
+
+/// 3.37.0：一个对称轨道内部所有点两两不重叠。
+fn orbit_ok(orbit: &[(usize, usize)], min_cheb: usize) -> bool {
+    for i in 0..orbit.len() {
+        for j in (i + 1)..orbit.len() {
+            if orbit[i].0.abs_diff(orbit[j].0).max(orbit[i].1.abs_diff(orbit[j].1)) < min_cheb {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 
