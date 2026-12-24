@@ -6,7 +6,8 @@ TMX MapForge Offline · 真实浏览器回归测试（3.14.0 新增，3.15.0 扩
 3.35.0 扩充第 20 节 WASM 引擎重编译 / 落点体检不误迁合法落点 / 同种子地形确定性；
 3.36.0 扩充第 21 节 旧墙残留 / 清空可撤销 / 资源读回 / 编号与队伍保持 / 实景贴图 / 镜像联动等；
 3.37.0 扩充第 22 节 补位间距 / 镜像批量参数 / PC 跟随系统标记；
-3.38.0 扩充第 23 节 资源点编辑与撤销 / 换图前备份 / 草稿保护 / 坐标跳转与标尺 / 二维码等）
+3.38.0 扩充第 23 节 资源点编辑与撤销 / 换图前备份 / 草稿保护 / 坐标跳转与标尺 / 二维码等；
+3.39.0 扩充第 24 节 导入地图资源点镜像删除一致性 / 草稿卡片收起 / 二维码错误提示）
 
 用 Playwright + Chromium 加载 assets 目录里的真实前端，点击真实按钮、跑真实的 WASM 引擎，
 断言 3.14.0 修复的缺陷与新增功能。与 tools/smoke-test.mjs（只检查静态资源）互补。
@@ -1309,6 +1310,47 @@ async def sec23(b, base):
     r = await m.evaluate("()=>{const q=s=>document.querySelector(s).getBoundingClientRect();document.getElementById('menuBtn').click();const a=document.querySelector('.recipe-row');return [document.documentElement.scrollWidth<=360,[...a.children].every(x=>x.getBoundingClientRect().right<=a.getBoundingClientRect().right+1)]}")
     check('23y 360px 手机：配方码一行（含二维码按钮）不溢出', r == [True, True], str(r)); await m.context.close()
 
+async def sec24(b, base):
+    # —— 24. 3.39.0：导入地图资源点镜像删除一致性 / 草稿卡片收起 / 二维码错误提示 ——
+    pg = await new_page(b, base); await pg.click('#animToggle'); await pg.evaluate("__tmx.S.nearRes.enabled=false")
+    SAME = """async()=>{const T=__tmx,t=await T.parseTmx(T.S.lastTmx),k=a=>a.map(String).sort().join(';');return k(t.resources)===k(T.S.snapshot.resource_positions)}"""
+    RES = "__tmx.S.snapshot.resource_positions.length"
+    SPOT = """()=>{const T=__tmx,S=T.S,[R,C]=T.dims();for(let r=6;r<R-6;r++)for(let c=6;c<C/2-8;c++)if([0,1].every(k=>!T.resPlaceIssue(S.snapshot,r,k?C-1-c:c,true))&&T.resourceCellValid(S.snapshot,r,c)&&T.resourceCellValid(S.snapshot,r,C-1-c))return {row:r,col:c};return null}"""
+    # 24a 导入地图对称检测为 none（下拉框仍是 vertical）时：放置按镜像加 2 个，删除也删掉这 2 个，撤销 / 重做数量一致
+    await gen(pg, w=120, players=4, mirror='vertical', res=10)
+    await pg.evaluate("window.__tmxA=__tmx.S.lastTmx.slice()")
+    await pg.evaluate("async()=>{const f=new File([window.__tmxA],'foo.tmx');const dt=new DataTransfer();dt.items.add(f);const i=document.getElementById('tmxFile');i.files=dt.files;i.dispatchEvent(new Event('change',{bubbles:true}))}"); await settle(pg)
+    n0 = await pg.evaluate(RES); p = await pg.evaluate(SPOT)
+    # 模拟对称检测判为 none：只改快照 meta，下拉框保持 vertical（3.38 中 23f 偶发失败的状态）
+    await pg.evaluate("()=>{__tmx.S.snapshot.meta.mirroring='none';document.getElementById('mirror').value='vertical'}")
+    await pg.evaluate("p=>__tmx.placeResourceAt(p)", p); await settle(pg); n1 = await pg.evaluate(RES)
+    await pg.evaluate("p=>__tmx.removeResourceAt(p)", p); await settle(pg); n2 = await pg.evaluate(RES); ok2 = await pg.evaluate(SAME)
+    seq = []
+    for f in ('globalUndo', 'globalUndo', 'globalRedo', 'globalRedo'):
+        await pg.evaluate(f"__tmx.{f}()"); await settle(pg); seq.append(await pg.evaluate(RES)); seq.append(await pg.evaluate(SAME))
+    check('24a 导入地图 meta=none 而下拉框=vertical：镜像放置 2 个、删除也删 2 个，撤销 / 重做每步 TMX 与画布一致',
+          n1 == n0 + 2 and n2 == n0 and ok2 and seq == [n1, True, n0, True, n1, True, n0, True], f'{n0} {n1} {n2} {ok2} {seq}')
+    # 24b 有地图后草稿卡片收起：生成地图后不再残留，清空画布后也不会以旧草稿信息重新出现
+    await pg.evaluate("__tmx.showDraftCard({mapName:'旧草稿',params:{width:80,height:80},spawnPositions:[[1,1]],savedAt:Date.now(),thumb:''})")
+    vis0 = await pg.evaluate("!document.getElementById('draftCard').hidden")
+    await pg.evaluate("__tmx.resetAll({keepParams:true})")
+    await gen(pg, w=120, players=4, mirror='vertical', res=6)
+    h1 = await pg.evaluate("document.getElementById('draftCard').hidden")
+    await pg.evaluate("__tmx.resetAll({keepParams:true})"); await pg.wait_for_timeout(150)
+    h2 = await pg.evaluate("[document.getElementById('draftCard').hidden, document.getElementById('emptyState').classList.contains('hide')]")
+    check('24b 生成地图后草稿卡片自动收起，之后清空画布也不会重新冒出旧草稿卡片', vis0 and h1 and h2 == [True, False], f'{vis0} {h1} {h2}')
+    # 24c 二维码编码失败时给出提示而不是未捕获异常；正常时弹出含 SVG 的二维码弹窗
+    r = await pg.evaluate("""async()=>{const T=__tmx,box=document.getElementById('toastBox'),o=QRLite.encode;let errs=[];const on=e=>errs.push(e);window.addEventListener('unhandledrejection',on);
+      QRLite.encode=()=>{throw new Error('内容太长，无法生成二维码')};await T.showRecipeQr();await new Promise(r=>setTimeout(r,80));
+      const msg=[...box.querySelectorAll('.toast')].map(t=>t.textContent).join('|');QRLite.encode=o;window.removeEventListener('unhandledrejection',on);
+      document.querySelectorAll('#toastBox .toast').forEach(t=>t.remove());
+      void T.showRecipeQr();await new Promise(r=>setTimeout(r,180));const m=document.getElementById('modal');const svg=!!m.querySelector('.qr-svg');
+      if(m.classList.contains('show')){const b=[...m.querySelectorAll('.modal-actions button')].find(x=>/关闭|取消/.test(x.textContent));b&&b.click()}
+      return {msg:msg.includes('无法生成二维码'),svg,errs:errs.length}}""")
+    check('24c 二维码：编码失败时提示「无法生成二维码」且无未捕获异常；正常时弹窗含二维码 SVG', r['msg'] and r['svg'] and r['errs'] == 0, str(r))
+    check('3.39.0 测试过程无页面错误', not pg.errors, str(pg.errors[:3]))
+    await pg.context.close()
+
 async def main():
     srv = serve(); base = f'http://127.0.0.1:{srv.server_address[1]}/index.html?debug'
     async with async_playwright() as p:
@@ -1317,6 +1359,9 @@ async def main():
         launch_opts = {'args': ['--no-sandbox']}
         if browser_exe: launch_opts['executable_path'] = browser_exe
         b = await p.chromium.launch(**launch_opts)
+        if os.environ.get('ONLY') == '24':
+            await sec24(b, base); await b.close(); srv.shutdown()
+            print('SECTION 24 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
         if os.environ.get('ONLY') == '23':
             await sec23(b, base); await b.close(); srv.shutdown()
             print('SECTION 23 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
@@ -1589,6 +1634,7 @@ async def main():
         await sec21(b, base)
         await sec22(b, base)
         await sec23(b, base)
+        await sec24(b, base)
         await b.close()
     srv.shutdown()
     print('\nALL BROWSER TESTS PASSED' if not FAILED else f'\nBROWSER TESTS FAILED ({len(FAILED)}): {FAILED}')

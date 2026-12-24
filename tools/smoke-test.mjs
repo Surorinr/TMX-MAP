@@ -63,8 +63,16 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.38.0 / 项目格式 3380', app.includes("const APP_VERSION = '3.38.0'") && app.includes('const PROJECT_FORMAT = 3380'));
-  check('3.38.0 Worker / PC 桥接标注已同步', worker.includes('3.38.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.38.0'));
+  check('前端版本为 v3.39.0 / 项目格式 3390', app.includes("const APP_VERSION = '3.39.0'") && app.includes('const PROJECT_FORMAT = 3390'));
+  check('3.39.0 Worker / PC 桥接标注已同步', worker.includes('3.39.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.39.0'));
+  check('3.39.0 修复锚点（直改模式删除按对称下拉框取镜像组 / 有地图即收起草稿卡片 / 二维码编码失败提示）', await (async () => {
+    const testSrc = await readFile(resolve(PROJECT_ROOT, 'tools/browser-tests/run.py'), 'utf8');
+    return ['const direct = resDirect(), mode = direct ? $(\'mirror\').value : (S.snapshot.meta?.mirroring || \'none\');',
+      'hideDraftCard(); // 3.39.0：画布上已经有地图了',
+      'try { d = recipeData(); code = encodeRecipe(d); q = QRLite.encode(code); n = q.size + 8; sum = recipeSummary(d); }',
+      'catch (e) { toast(\'无法生成二维码：\' + (e?.message || e), \'warn\', 4200); return; }',
+      'showDraftCard, hideDraftCard, HistoryStore'].every(k => app.includes(k)) && testSrc.includes('async def sec24(b, base):');
+  })());
   check('3.38.0 修复锚点（随机组登记 / 草稿抢救 / 换图前备份 / 微调加锁 / 空白输入 / 单指网格笔画 / 视图方案按图层匹配）',
     ["if (action === 'quick_generate' || action === 'place_resource_random') S.randomResourceKeys", 'async function rescueDraft()', 'async function stashCurrent(', 'pick.engineSeq === Engine.seq',
       'const lastValid = new Map();', 'function commitGridStroke()', 'const matchedViewPreset', 'finally { busy(false); S.locked = false; }', 'await polySyncChain;'].every(k => app.includes(k)));
@@ -174,7 +182,7 @@ try {
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 52') && gradleConfig.includes('versionName = "3.38.0-offline"') && cargoConfig.includes('version = "3.38.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.38.0"') && tauriConfig.includes('"version": "3.38.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 53') && gradleConfig.includes('versionName = "3.39.0-offline"') && cargoConfig.includes('version = "3.39.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.39.0"') && tauriConfig.includes('"version": "3.39.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';

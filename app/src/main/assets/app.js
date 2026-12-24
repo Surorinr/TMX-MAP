@@ -1,5 +1,8 @@
 /*
  * 铁锈战争地图生成器 · TMX MapForge Offline
+ * 版本 3.39.0 —— 修复导入地图资源点删除与放置的镜像模式不一致（对称轴检测为 none 时镜像放置的点只能删掉一半）、
+ *              生成 / 导入新地图后草稿卡片仍残留并在清空画布后重新出现、配方码二维码生成失败时没有提示；
+ *              跨平台版本滚动并重新编译验证 WASM / APK / PC。
  * 版本 3.38.0 —— 修复右键删一个资源点误删全部、未恢复的草稿与导入前的地图被覆盖、微调期间删掉的出生点复活、资源点可重叠放置等；
  *              导入 / 恢复 / 择优采用的地图可直接增删资源点，资源点操作进入全局撤销；新增配方码二维码（qr.js）、自适应网格与坐标标尺、
  *              坐标 / 玩家跳转、草稿卡片、潮水退去的地形显影；引擎与原生层未改动。
@@ -118,8 +121,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.38.0';
-const PROJECT_FORMAT = 3380; // 3.38.0：仅版本标记；草稿多了可选的 thumb 缩略图字段，旧版会忽略，旧项目照常读取
+const APP_VERSION = '3.39.0';
+const PROJECT_FORMAT = 3390; // 3.39.0：仅版本标记（项目载荷结构不变，旧项目照常读取）
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -1645,6 +1648,7 @@ function selectSpawn(i, center = false) {
 function setSnapshot(s, { fit = false, fade = false } = {}) {
   if (!s) return;
   S.snapshot = s;
+  hideDraftCard(); // 3.39.0：画布上已经有地图了，启动时的「继续上次的地图」草稿卡片必须收起，避免之后清空画布时又以旧草稿信息重新冒出来
   const done = s.meta?.completed_step ?? -1;
   if (S.source === 'engine' && done + 1 > S.step) S.step = clamp(done + 1, 0, 5);
   $('emptyState').classList.toggle('hide', true);
@@ -1739,7 +1743,8 @@ function mirrorBatches(points, mode, rows, cols) {
 }
 /** 引擎里的资源点（不含 JS 侧补的近家资源点） */
 const engineResourcePoints = () => (S.snapshot?.resource_positions || []).filter(p => !S.nearResKeys.has(keyOf(p))).map(p => [p[0], p[1]]);
-/** 清空引擎的 items 图层并放回指定资源点；missing = 没能放回去的数量，last = 最后一次引擎返回。放回后每个点（含镜像）各自成组，可以单独删除 */
+/** 清空引擎的 items 图层并放回指定资源点；missing = 没能放回去的数量，last = 最后一次引擎返回。
+ *  放回时按镜像轨道成组（同一轨道的镜像点合成一组，与手动镜像放置一致），不再是一大组随机点，因此之后删一个不会删光全部 */
 async function rebuildEngineItems(points, label) {
   const [rows, cols] = dims(), jobs = mirrorBatches(points, S.snapshot?.meta?.mirroring || 'none', rows, cols);
   busy(true, label, '', 0);
@@ -3524,8 +3529,14 @@ async function removeResourceAt(cell) {
   // 3.9.0：近家资源点是 JS 侧管理的，引擎并不知道它们存在，remove_resource_manual 这个引擎 RPC 对它们无效，必须单独路由。
   // 3.15.0：加锁执行。旧版在 await 写回 TMX 期间不加锁，用户此时点「生成」，删除补丁会被重做到新地图上（见 mutateTmx）
   if (S.nearResKeys.has(keyOf(hit))) { await locked(() => removeNearSpawnResourceAt(hit)); return; }
-  const [rows, cols] = dims(), orbit = new Set(engineMirrors(hit[0], hit[1], rows, cols, S.snapshot.meta?.mirroring).map(keyOf));
-  if (resDirect()) {
+  /* 3.39.0 修复：直改模式（导入 / 恢复 / 引擎失效）下删除资源点原本按 snapshot.meta.mirroring 取镜像组，
+   * 而放置（placeResourceAt）用的是界面上的「对称」下拉框。导入的地图若对称检测判为 none（生成时对称的地图也有
+   * 小概率因容差被判 none），下拉框仍保留上一个值：放置按下拉框加了一对镜像点，删除却只删掉点中的那一个，
+   * 之后撤销 / 重做每一步数量都对不上（浏览器回归 23f 偶发失败）。现在直改模式与放置统一用下拉框的对称模式；
+   * 引擎路径仍按快照 meta（随机布置时的对称模式）取轨道。 */
+  const direct = resDirect(), mode = direct ? $('mirror').value : (S.snapshot.meta?.mirroring || 'none');
+  const [rows, cols] = dims(), orbit = new Set(engineMirrors(hit[0], hit[1], rows, cols, mode).map(keyOf));
+  if (direct) {
     const pts = (S.snapshot.resource_positions || []).filter(q => orbit.has(keyOf(q)) && !S.nearResKeys.has(keyOf(q))).map(q => [q[0], q[1]]);
     await locked(async () => {
       const op = await recordRes(() => patchResources([], pts));
@@ -8290,7 +8301,10 @@ async function copyRecipe() {
  * 编码在本机完成（qr.js），黑码白底固定不随主题变化，保证能扫出来。 */
 async function showRecipeQr() {
   if (!guard()) return;
-  const d = recipeData(), code = encodeRecipe(d), q = QRLite.encode(code), n = q.size + 8, sum = recipeSummary(d);
+  // 3.39.0：编码 / 绘制失败（例如未来配方码超出二维码版本 15 的 412 字节容量）时给出提示，而不是未捕获的 Promise 拒绝
+  let d, code, q, n, sum;
+  try { d = recipeData(); code = encodeRecipe(d); q = QRLite.encode(code); n = q.size + 8; sum = recipeSummary(d); }
+  catch (e) { toast('无法生成二维码：' + (e?.message || e), 'warn', 4200); return; }
   const k = await uiChoice('配方码二维码', `<div class="qr-card"><svg class="qr-svg" viewBox="-4 -4 ${n} ${n}" shape-rendering="crispEdges" role="img" aria-label="配方码二维码"><rect x="-4" y="-4" width="${n}" height="${n}" fill="#fff"/><path d="${q.path}" fill="#0b1220"/></svg></div>
     <p class="help-p qr-sum">${escapeHtml(sum)}</p>
     <p class="help-p">用手机扫码会得到一段 <code>TMX1-</code> 开头的文字，复制后在 App 里点「使用配方码」即可套用同一套参数。</p>
@@ -9798,5 +9812,5 @@ function applyThemeAnimated(choice, fromEl) {
   }, 240);
 }
 
-if (/[?&]debug\b/.test(location.search)) window.__tmx = { resDirect, resPlaceIssue, stepResource, patchResources, matchedViewPreset, gridSteps, cmdkJumps, showRecipeQr, startTide, tideState: () => tide, ping, stashCurrent, rescueDraft, surpriseGenerate, tuneFairness, showCandidates, HistoryStore, ProjectStore, runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, tileScene, renderMap, setTilesLayer, ensureTiles, exportTilesImage, prepareTilePicture, moveSpawn, nudgeSpawn, mirrorMates, wallStateSig, finalizeOnEngine, ProjectStore, newProject, placeResourceAt, removeResourceAt, polygonClickAt, setMode, selectSpawn, buildCandidate, teamOf, candidateTmx, flyToCell, analysisSig, tilesUsable, mirrorBatches, rehomeSpawns, get routeCache() { return routeCache; } };
+if (/[?&]debug\b/.test(location.search)) window.__tmx = { resDirect, resPlaceIssue, stepResource, patchResources, matchedViewPreset, gridSteps, cmdkJumps, showRecipeQr, startTide, tideState: () => tide, ping, stashCurrent, rescueDraft, surpriseGenerate, tuneFairness, showCandidates, showDraftCard, hideDraftCard, HistoryStore, ProjectStore, runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, tileScene, renderMap, setTilesLayer, ensureTiles, exportTilesImage, prepareTilePicture, moveSpawn, nudgeSpawn, mirrorMates, wallStateSig, finalizeOnEngine, ProjectStore, newProject, placeResourceAt, removeResourceAt, polygonClickAt, setMode, selectSpawn, buildCandidate, teamOf, candidateTmx, flyToCell, analysisSig, tilesUsable, mirrorBatches, rehomeSpawns, get routeCache() { return routeCache; } };
 boot();
