@@ -107,7 +107,7 @@
     <div class="size-presets" aria-label="尺寸预设"><span>尺寸预设</span><button data-size="80">80²</button><button data-size="120">120²</button><button data-size="160">160²</button><button data-size="256">256²</button><button data-size="400">400²</button></div>
     <div class="preset-row" aria-label="我的参数方案"><span>我的方案</span><select id="userPreset" aria-label="选择已保存的参数方案"><option value="">暂无方案</option></select><button id="presetSave" type="button" title="把当前参数保存为方案">保存</button><button id="presetDel" type="button" title="删除所选方案" disabled>删除</button></div>
     <!-- 3.17.0：配方码（整套参数 + 形态种子编成短码，发给别人粘贴即可还原） -->
-    <div class="recipe-row" aria-label="配方码"><span>配方码 <em class="new-tag">新</em></span><button id="recipeCopy" type="button" title="把整套参数（含地形形态与种子）编成一串短码，发到群里，对方粘贴即可还原"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg><span class="rc-label">复制配方码</span><span class="rc-done">已复制</span></button><button id="recipePaste" type="button" title="粘贴别人分享的配方码，一键套用参数（也可以在画布区直接 Ctrl+V）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="12" height="17" rx="2.5"/><path d="M9.5 4V3h5v1M9 11h6M9 15h4"/></svg><span>使用配方码</span></button></div>
+    <div class="recipe-row" aria-label="配方码"><span>配方码</span><button id="recipeCopy" type="button" title="把整套参数（含地形形态与种子）编成一串短码，发到群里，对方粘贴即可还原"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg><span class="rc-label">复制配方码</span><span class="rc-done">已复制</span></button><button id="recipePaste" type="button" title="粘贴别人分享的配方码，一键套用参数（也可以在画布区直接 Ctrl+V）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="12" height="17" rx="2.5"/><path d="M9.5 4V3h5v1M9 11h6M9 15h4"/></svg><span>使用配方码</span></button><button id="recipeQr" type="button" class="qr-btn" title="把配方码显示成二维码，手机扫码即可获取" aria-label="配方码二维码"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2.5v2.5M20 14v2.5M14 20h2.5M20 20v-.01" stroke-linecap="round"/></svg></button></div>
     </div></div>
   </section>
 
@@ -262,7 +262,7 @@
 <article class="map-panel no-map" id="mapPanel">
   <div class="toolbar">
     <div class="status-wrap"><span class="status-label">状态</span><span id="status" aria-live="polite">等待本地生成引擎…</span></div>
-    <span id="stats" class="stats"></span><button id="healthBadge" class="health-badge" type="button" hidden aria-label="地图健康度"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.2-5 3.6 10L15 12h6"/></svg><span class="hb-num">0</span><span class="hb-delta" aria-hidden="true"></span></button><!-- 3.17.0：实时体检徽章 --><span id="coord" class="coord" aria-live="off">—</span>
+    <span id="stats" class="stats"></span><button id="healthBadge" class="health-badge" type="button" hidden aria-label="地图健康度"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.2-5 3.6 10L15 12h6"/></svg><span class="hb-num">0</span><span class="hb-delta" aria-hidden="true"></span></button><!-- 3.17.0：实时体检徽章 --><button type="button" id="coord" class="coord" aria-live="off" title="点击输入坐标或玩家编号，跳过去">—</button>
   </div>
   <div class="theme-fx" aria-hidden="true"><i class="fx-a"></i><i class="fx-b"></i><i class="fx-c"></i></div><!-- 3.16.0：动态主题背景图层（画布在动态主题下透明清屏） -->
   <canvas id="map" aria-label="地图画布"></canvas>
@@ -271,6 +271,8 @@
     <b>还没有地图</b>
     <span>设置参数后点击「生成地图」，或导入 TMX / 项目文件</span>
     <span class="empty-tip">按 <kbd>Ctrl</kbd>+<kbd>K</kbd> 打开命令面板，搜索任意功能</span>
+    <!-- 3.38.0：上次的草稿（启动时检测到才显示） -->
+    <button type="button" class="draft-card" id="draftCard" hidden><img id="draftThumb" alt="" hidden><span class="draft-text"><small>继续上次的地图</small><b id="draftName" data-i18n-skip></b><span id="draftMeta"></span></span></button>
   </div>
   <!-- 3.15.0：测距地形剖面 -->
   <div id="measureProfile" class="measure-profile" aria-hidden="true" aria-live="polite"></div>
@@ -349,6 +351,7 @@
 <script src="desktop-bridge.js"></script>
 <!-- 3.8.0：地形形态算法（主线程只用到模板列表与配色；计算在 shape-worker.js 中进行） -->
 <script src="terrain-shapes.js"></script>
+<script src="qr.js"></script><!-- 3.38.0：离线二维码编码器 -->
 <script src="tile-view.js"></script><!-- 3.36.0：实景贴图渲染器 -->
 <script src="i18n.js"></script><!-- 3.26.0：界面多语言（简 / 繁 / EN / FR / DE / 日 / 한 / RU / ES） -->
 <script type="module" src="app.js"></script>

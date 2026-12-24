@@ -15,8 +15,9 @@ const dist2 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 function intOf(id, min, max, dft) {
-  let v = Math.round(Number($(id)?.value));
-  if (!Number.isFinite(v)) v = dft;
+  const raw = String($(id)?.value ?? '').trim();
+  let v = raw === '' ? NaN : Math.round(Number(raw));
+  if (!Number.isFinite(v)) v = lastValid.get(id) ?? dft;
   return clamp(v, min, max);
 }
 

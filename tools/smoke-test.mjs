@@ -63,8 +63,17 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.37.0 / 项目格式 3370', app.includes("const APP_VERSION = '3.37.0'") && app.includes('const PROJECT_FORMAT = 3370'));
-  check('3.37.0 Worker / PC 桥接标注已同步', worker.includes('3.37.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.37.0'));
+  check('前端版本为 v3.38.0 / 项目格式 3380', app.includes("const APP_VERSION = '3.38.0'") && app.includes('const PROJECT_FORMAT = 3380'));
+  check('3.38.0 Worker / PC 桥接标注已同步', worker.includes('3.38.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.38.0'));
+  check('3.38.0 修复锚点（随机组登记 / 草稿抢救 / 换图前备份 / 微调加锁 / 空白输入 / 单指网格笔画 / 视图方案按图层匹配）',
+    ["if (action === 'quick_generate' || action === 'place_resource_random') S.randomResourceKeys", 'async function rescueDraft()', 'async function stashCurrent(', 'pick.engineSeq === Engine.seq',
+      'const lastValid = new Map();', 'function commitGridStroke()', 'const matchedViewPreset', 'finally { busy(false); S.locked = false; }', 'await polySyncChain;'].every(k => app.includes(k)));
+  check('3.38.0 新功能锚点（资源点直改 TMX 与撤销 / 二维码先于 app.js 加载 / 坐标跳转 / 标尺 / 草稿卡片 / 显影）', await (async () => {
+    const qr = await readFile(resolve(ROOT, 'qr.js'), 'utf8');
+    return qr.includes('root.QRLite') && html.indexOf('src="qr.js"') > 0 && html.indexOf('src="qr.js"') < html.indexOf('src="app.js"')
+      && ['async function patchResources(', 'async function stepResource(', 'function resPlaceIssue(', 'async function showRecipeQr()', 'function cmdkJumps(', 'const gridSteps', 'function showDraftCard(', 'function drawTide('].every(k => app.includes(k))
+      && ['id="recipeQr"', 'id="draftCard"', '<button type="button" id="coord"'].every(k => html.includes(k)) && css.includes('.draft-card{') && css.includes('.qr-svg{');
+  })());
   check('3.36.0 实景贴图渲染器：脚本先于 app.js 加载、五份蓝图的瓦片集都有内嵌贴图、图层 / 样式 / 命令齐全', await (async () => {
     const tv = await readFile(resolve(ROOT, 'tile-view.js'), 'utf8');
     const bpOk = await Promise.all([1, 2, 3, 4, 5].map(async i => {
@@ -165,7 +174,7 @@ try {
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 51') && gradleConfig.includes('versionName = "3.37.0-offline"') && cargoConfig.includes('version = "3.37.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.37.0"') && tauriConfig.includes('"version": "3.37.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 52') && gradleConfig.includes('versionName = "3.38.0-offline"') && cargoConfig.includes('version = "3.38.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.38.0"') && tauriConfig.includes('"version": "3.38.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';

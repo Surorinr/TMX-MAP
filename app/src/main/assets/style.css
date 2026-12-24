@@ -1567,7 +1567,7 @@ html.theme-switching body[data-fx] .theme-fx *::after {
 .sidebar-scroll>.card:nth-child(5){animation-delay:.29s}.sidebar-scroll>.card:nth-child(6){animation-delay:.35s}.sidebar-scroll>.card:nth-child(7){animation-delay:.41s}
 
 /* ① 配方码 */
-.recipe-row{display:grid;grid-template-columns:auto 1fr 1fr;gap:6px;align-items:center;margin-top:8px;font-size:11.5px;color:var(--muted)}
+.recipe-row{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;align-items:center;margin-top:8px;font-size:11.5px;color:var(--muted)}
 .recipe-row button{position:relative;min-height:32px;padding:3px 10px;font-size:12px;border-radius:9px;display:flex;align-items:center;justify-content:center;gap:6px;overflow:hidden}
 .recipe-row svg{width:15px;height:15px;flex:none;transition:transform .25s var(--ease-spring)}
 .recipe-row .rc-done{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:6px;color:#fff;font-weight:700;
@@ -2239,3 +2239,42 @@ body.fx-off[data-fx="neon"] .fx-c::after{opacity:0!important}
 .tiles-on .legend-item:has(.legend-dot.wall){opacity:.35}
 #linkToggle.active{border-color:color-mix(in srgb,#b88cff 60%,transparent);background:color-mix(in srgb,#b88cff 20%,transparent);color:var(--text)}
 @media (prefers-reduced-motion:reduce){.map-controls #tilesBtn.is-new::after{animation:none}}
+
+/* ==================================================================== 3.38.0
+ * 步骤名不再截断 · 草稿卡片 · 配方码二维码 · 可点的坐标牌 · 撤销步数角标 */
+.step{padding:7px 6px;gap:5px;font-size:11px}
+.step span{letter-spacing:-.01em}
+
+/* 坐标牌：看起来还是一块读数，悬停 / 聚焦时才显出可以点 */
+button.coord{font:inherit;font-size:11px;font-variant-numeric:tabular-nums;min-height:0;line-height:1.5;cursor:pointer;box-shadow:none;transition:border-color .2s,color .2s}
+@media (hover:hover){button.coord:hover:not(:disabled){transform:none!important;border-color:var(--accent);color:var(--text);background:var(--input)}}
+
+/* 继续上次的地图 */
+.draft-card{pointer-events:auto;display:flex;align-items:center;gap:12px;margin-top:10px;padding:9px 16px 9px 9px;border-radius:14px;text-align:left;background:var(--glass);border:1px solid var(--line-2);color:var(--text);max-width:min(340px,86vw);box-shadow:0 10px 26px rgba(0,0,0,.16);animation:draftIn .5s var(--ease-spring) both}
+.draft-card[hidden]{display:none}
+.draft-card img{width:58px;height:58px;object-fit:contain;border-radius:8px;background:#0a1423;flex:none;image-rendering:pixelated;transition:transform .35s var(--ease-spring)}
+.draft-text{display:flex;flex-direction:column;gap:1px;min-width:0}
+.empty-state .draft-card .draft-text small{font-size:11px;color:var(--accent);font-weight:700}
+.empty-state .draft-card .draft-text b{font-size:14px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty-state .draft-card .draft-text span{font-size:11.5px;color:var(--muted);max-width:none}
+.empty-state.has-draft .empty-tip{display:none}
+.empty-state.hide .draft-card{pointer-events:none}
+@media (hover:hover){.draft-card:hover{border-color:var(--accent)}.draft-card:hover img{transform:scale(1.08) rotate(-2deg)}}
+@keyframes draftIn{from{opacity:0;transform:translateY(14px) scale(.96)}to{opacity:1;transform:none}}
+
+/* 配方码二维码：先铺白底，再由中心向外显出黑码 */
+.recipe-row>span:first-child{grid-column:1/-1}
+.qr-btn{padding:3px 9px!important}
+@media(max-width:650px){.draft-card{max-width:calc(100vw - 132px);gap:9px;padding-right:11px}.draft-card img{width:48px;height:48px}.empty-state .draft-card .draft-text span{font-size:11px}}
+.qr-card{display:grid;place-items:center;padding:14px;border-radius:14px;background:var(--card-2);border:1px solid var(--line)}
+.qr-svg{width:min(62vw,264px);height:auto;border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.24)}
+.qr-svg path{transform-origin:center;transform-box:fill-box;animation:qrIn .42s var(--ease-out) both .08s}
+.qr-sum{text-align:center;color:var(--text-2)}
+@keyframes qrIn{from{opacity:0;clip-path:circle(0 at 50% 50%)}to{opacity:1;clip-path:circle(75% at 50% 50%)}}
+
+/* 撤销 / 重做：角标显示还剩几步 */
+#undoGlobal,#redoGlobal,#fabUndo{position:relative}
+#undoGlobal[data-n]::after,#redoGlobal[data-n]::after,#fabUndo[data-n]::after{content:attr(data-n);position:absolute;top:2px;right:2px;min-width:15px;height:15px;padding:0 3px;border-radius:8px;display:grid;place-items:center;font-size:9.5px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums;color:#fff;background:var(--accent);pointer-events:none}
+#fabUndo[data-n]::after{top:4px;right:4px}
+
+@media (prefers-reduced-motion: reduce){.draft-card,.qr-svg path{animation:none!important}.draft-card img{transition:none}}

@@ -85,6 +85,16 @@
     [/^只删这 (\d+) 个$/, ['Only these $1', 'Seulement ces $1', 'Nur diese $1', 'この $1 個だけ削除', '이 $1개만 삭제', 'Только эти $1', 'Solo estos $1']],
     [/^已删除 (\d+) 个资源点$/, ['$1 resources deleted', '$1 ressources supprimées', '$1 Ressourcen gelöscht', '資源を $1 個削除しました', '자원 $1개 삭제됨', 'Удалено ресурсов: $1', '$1 recursos eliminados']],
     [/^(\d+) 位玩家的地盘明显偏小$/, ['$1 players have clearly less territory', '$1 joueurs ont nettement moins de territoire', '$1 Spieler haben deutlich weniger Gebiet', '$1 人の領地が明らかに狭い', '$1명의 영토가 눈에 띄게 작음', 'Игроков с заметно меньшей территорией: $1', '$1 jugadores tienen claramente menos territorio']],
+    // 3.38.0：撤销按钮说明 / 坐标跳转 / 二维码 / 资源点清空
+    [/^全局撤销：(.+)$/, ['Undo: $1', 'Annuler : $1', 'Rückgängig: $1', '元に戻す：$1', '실행 취소: $1', 'Отменить: $1', 'Deshacer: $1']],
+    [/^全局重做：(.+)$/, ['Redo: $1', 'Rétablir : $1', 'Wiederholen: $1', 'やり直す：$1', '다시 실행: $1', 'Повторить: $1', 'Rehacer: $1']],
+    [/^共 (\d+) 步$/, ['$1 steps', '$1 étapes', '$1 Schritte', '全 $1 手順', '총 $1단계', 'шагов: $1', '$1 pasos']],
+    [/^跳到坐标 (\d+), (\d+)$/, ['Go to $1, $2', 'Aller en $1, $2', 'Gehe zu $1, $2', '座標 $1, $2 へ移動', '좌표 $1, $2(으)로 이동', 'Перейти к $1, $2', 'Ir a $1, $2']],
+    [/^跳到玩家 (\d+)$/, ['Go to player $1', 'Aller au joueur $1', 'Gehe zu Spieler $1', 'プレイヤー $1 へ移動', '플레이어 $1(으)로 이동', 'Перейти к игроку $1', 'Ir al jugador $1']],
+    [/^坐标超出地图范围（(\d+×\d+)）$/, ['Outside the map ($1)', 'Hors de la carte ($1)', 'Außerhalb der Karte ($1)', 'マップの範囲外です（$1）', '맵 범위를 벗어남 ($1)', 'За пределами карты ($1)', 'Fuera del mapa ($1)']],
+    [/^二维码已保存：(.+)$/, ['QR code saved: $1', 'QR code enregistré : $1', 'QR-Code gespeichert: $1', 'QR コードを保存しました：$1', 'QR 코드 저장됨: $1', 'QR-код сохранён: $1', 'Código QR guardado: $1']],
+    [/^已放置 (\d+) 个资源点$/, ['$1 resources placed', '$1 ressources placées', '$1 Ressourcen platziert', '資源を $1 個配置しました', '자원 $1개를 놓았습니다', 'Размещено ресурсов: $1', '$1 recursos colocados']],
+    [/^已清空 (\d+) 个资源点$/, ['$1 resources cleared', '$1 ressources effacées', '$1 Ressourcen entfernt', '資源を $1 個消去しました', '자원 $1개를 지웠습니다', 'Удалено ресурсов: $1', '$1 recursos borrados']],
     // 通用「A（B）」：只有括号内外都翻译成功才改写，否则保持原文（不会出现中文配半角括号）
     [/^(.+?)（(.+)）$/, ['$1 ($2)', '$1 ($2)', '$1 ($2)', '$1（$2）', '$1 ($2)', '$1 ($2)', '$1 ($2)'], true]
   ];
