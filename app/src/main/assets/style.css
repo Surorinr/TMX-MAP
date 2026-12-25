@@ -2278,3 +2278,7 @@ button.coord{font:inherit;font-size:11px;font-variant-numeric:tabular-nums;min-h
 #fabUndo[data-n]::after{top:4px;right:4px}
 
 @media (prefers-reduced-motion: reduce){.draft-card,.qr-svg path{animation:none!important}.draft-card img{transition:none}}
+
+/* ==================================================================== 3.40.0：多边形顶点拖动 */
+#map.on-vertex{cursor:grab}
+#map.on-vertex:active{cursor:grabbing}

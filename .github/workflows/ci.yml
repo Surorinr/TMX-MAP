@@ -1,0 +1,110 @@
+# 3.40.0：自动构建与测试
+#   checks  —— 语法 / 静态锚点 / 引擎与算法测试（与本地 bash tools/check.sh 相同）
+#   browser —— 真实 Chromium 回归，按节分片并行
+#   engine  —— Rust 引擎源码能通过编译检查（不重新产出 WASM：产物是否逐字节一致取决于工具链版本）
+#   android —— 调试版 APK（未签名的正式版请在本机用自己的密钥构建）
+#   desktop —— Windows 版 exe 与 Rust 单元测试
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - name: 安装 Python 依赖
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy opencv-python-headless
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: bash tools/check.sh
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        sections: ['1 11', '12 13 14', '15 16 17 18 19 20', '21 22 24', '23', '25 26']
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - name: 安装 Playwright 与 Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          # run.py 会优先用系统浏览器；这里固定用 Playwright 自带的 Chromium，与本地测试一致
+          echo "CHROMIUM_EXECUTABLE=$(python -c 'from playwright.sync_api import sync_playwright as s; p = s().start(); print(p.chromium.executable_path); p.stop()')" >> "$GITHUB_ENV"
+      - name: 浏览器回归（第 ${{ matrix.sections }} 节）
+        run: |
+          rc=0
+          for n in ${{ matrix.sections }}; do
+            echo "::group::第 $n 节"
+            ONLY=$n python3 tools/browser-tests/run.py || rc=1
+            echo "::endgroup::"
+          done
+          exit $rc
+
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: original-rust-map-gen } }
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - run: cargo +stable check --locked --target wasm32-unknown-unknown
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: '17', cache: gradle }
+      - run: bash ./gradlew --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults: { run: { working-directory: desktop, shell: bash } }
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal
+      # .cargo/config.toml 把依赖源指向国内镜像，只为本机构建提速，文件头注明可安全删除
+      - run: rm -f .cargo/config.toml
+      - run: cargo +stable test --locked
+      - run: cargo +stable build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-exe
+          path: desktop/target/release/tmx-mapforge.exe
+          if-no-files-found: error

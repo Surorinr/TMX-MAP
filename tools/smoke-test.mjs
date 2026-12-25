@@ -63,8 +63,14 @@ try {
     htmlRes.text(), appRes.text(), cssRes.text(), workerRes.text(), shapeWorkerRes.text(), tsRes.text()
   ]);
   check('首页通过本地 HTTP 正常提供', htmlRes.status === 200 && html.includes('<html'));
-  check('前端版本为 v3.39.0 / 项目格式 3390', app.includes("const APP_VERSION = '3.39.0'") && app.includes('const PROJECT_FORMAT = 3390'));
-  check('3.39.0 Worker / PC 桥接标注已同步', worker.includes('3.39.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.39.0'));
+  check('前端版本为 v3.40.0 / 项目格式 3400', app.includes("const APP_VERSION = '3.40.0'") && app.includes('const PROJECT_FORMAT = 3400'));
+  check('3.40.0 Worker / PC 桥接标注已同步', worker.includes('3.40.0 版本同步') && (await readFile(resolve(ROOT, 'desktop-bridge.js'), 'utf8')).includes('当前 3.40.0'));
+  check('3.40.0 修复锚点（未完成地图不改 TMX / 丢弃前确认 / 换图途中的草稿 / 历史索引 / 视图不重置 / 输入法）',
+    ['if (mapUnfinished()) return null;\n  const owner = S.snapshot;', 'async function confirmDropEdits()', 'let heldDraft = null;', 'if (idx.length !== n0)', 'if (fit || first) fitView(); else scheduleRender();', 'const imeKey = e => e.isComposing'].every(k => app.includes(k)));
+  check('3.40.0 新功能锚点（分步编辑进度 / 引擎重连 / 多边形顶点拖动 / 光标样式 / 回归章节）', await (async () => {
+    const testSrc = await readFile(resolve(PROJECT_ROOT, 'tools/browser-tests/run.py'), 'utf8');
+    return ['const PROGRESS_V = 1;', 'async function replaySteps(', 'async function ensureEngineSteps()', 'function movePolygonVertex('].every(k => app.includes(k)) && css.includes('#map.on-vertex') && testSrc.includes('async def sec26(b, base):');
+  })());
   check('3.39.0 修复锚点（直改模式删除按对称下拉框取镜像组 / 有地图即收起草稿卡片 / 二维码编码失败提示）', await (async () => {
     const testSrc = await readFile(resolve(PROJECT_ROOT, 'tools/browser-tests/run.py'), 'utf8');
     return ['const direct = resDirect(), mode = direct ? $(\'mirror\').value : (S.snapshot.meta?.mirroring || \'none\');',
@@ -182,7 +188,7 @@ try {
     readFile(resolve(PROJECT_ROOT, 'desktop/Cargo.lock'), 'utf8'),
     readFile(resolve(PROJECT_ROOT, 'desktop/tauri.conf.json'), 'utf8')
   ]);
-  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 53') && gradleConfig.includes('versionName = "3.39.0-offline"') && cargoConfig.includes('version = "3.39.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.39.0"') && tauriConfig.includes('"version": "3.39.0"'));
+  check('Android / Web / PC 的版本号一致', gradleConfig.includes('versionCode = 54') && gradleConfig.includes('versionName = "3.40.0-offline"') && cargoConfig.includes('version = "3.40.0"') && cargoLock.includes('name = "tmx-mapforge-desktop"\nversion = "3.40.0"') && tauriConfig.includes('"version": "3.40.0"'));
   const saveBlockStart = app.indexOf('async function saveProject(silent = false)');
   const saveBlockEnd = app.indexOf('let autoSaveTimer', saveBlockStart);
   const saveBlock = saveBlockStart >= 0 && saveBlockEnd > saveBlockStart ? app.slice(saveBlockStart, saveBlockEnd) : '';

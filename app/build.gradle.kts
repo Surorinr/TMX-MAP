@@ -59,8 +59,9 @@ android {
         // 3.36.0-offline (50) → 3.37.0-offline (51)：引擎侧旧墙清理 + 镜像轨道不重叠 + PC 跟随系统标题栏 + 实景贴图刷新修复
         // 3.37.0-offline (51) → 3.38.0-offline (52)：右键删一个资源点误删全部 / 旧草稿与导入前地图被覆盖等修复 + 导入地图可编辑资源点 + 资源点撤销 + 配方码二维码 + 坐标标尺与跳转（引擎与原生层未改动）
         // 3.38.0-offline (52) → 3.39.0-offline (53)：资源点镜像删除一致性 + 草稿卡片收起 + 二维码错误提示
-        versionCode = 53
-        versionName = "3.39.0-offline"
+        // 3.39.0-offline (53) → 3.40.0-offline (54)：审查修复（跨地图 TMX 污染 / 未备份编辑被丢弃 / 视图被重置等）+ 分步编辑进度保存与恢复 + 多边形顶点拖动 + CI（引擎与原生层未改动）
+        versionCode = 54
+        versionName = "3.40.0-offline"
     }
     signingConfigs {
         create("release") {

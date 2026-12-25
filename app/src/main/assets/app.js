@@ -1,5 +1,8 @@
 /*
  * 铁锈战争地图生成器 · TMX MapForge Offline
+ * 版本 3.40.0 —— 新增「分步编辑进度」：画到一半的地图关掉、换图、引擎重启后都能接着改地形（步骤随草稿 / 备份 / 历史 / 项目文件保存）；
+ *              多边形顶点可直接拖动；修复未完成的地图补近家资源会改坏上一张地图的 TMX、没写进 TMX 的编辑被静默丢弃、版本历史索引损坏、
+ *              生成途中切后台草稿丢队伍、放大后每次编辑视图都弹回整图等 13 项（详见 README「本次变更」与 CHANGELOG）。
  * 版本 3.39.0 —— 修复导入地图资源点删除与放置的镜像模式不一致（对称轴检测为 none 时镜像放置的点只能删掉一半）、
  *              生成 / 导入新地图后草稿卡片仍残留并在清空画布后重新出现、配方码二维码生成失败时没有提示；
  *              跨平台版本滚动并重新编译验证 WASM / APK / PC。
@@ -121,8 +124,8 @@
  *   Pointer    —— 统一手势状态机：平移 / 双指缩放 / 画笔 / 多边形 / 放置 / 拖动出生点 / 长按删除
  *   Project    —— IndexedDB 项目存储（可保存大体积 TMX），兼容旧版 localStorage 草稿
  */
-const APP_VERSION = '3.39.0';
-const PROJECT_FORMAT = 3390; // 3.39.0：仅版本标记（项目载荷结构不变，旧项目照常读取）
+const APP_VERSION = '3.40.0';
+const PROJECT_FORMAT = 3400; // 3.40.0：项目载荷新增可选的 progress（分步编辑进度）；旧项目照常读取，旧版 App 会忽略该字段
 const $ = id => document.getElementById(id);
 const MAX_SPAWN_POINTS = 100; // 3.19.0：50 → 100（51～100 号槽位的指挥中心瓦片在导出时自动补进 TMX，见 extendCcTileset）
 const ENGINE_MAX_CC = 50;     // 3.19.0：WASM 引擎与内置蓝图只有 50 个指挥中心槽位；超出部分由 JS 智能布点补齐
@@ -245,6 +248,8 @@ const S = {
   polygonSeq: 1, polyUndo: [], polyRedo: [],
   randomResourceKeys: new Set(),
   brushOps: [], brushRedo: [],
+  stepBase: null, stepHeight: null, polyMirror: null, bakes: [], // 3.40.0：重放分步编辑所需的底稿 / 高度参数 / 多边形镜像方式 / 每次完成地图时的墙体，见「分步编辑进度」
+  stepSaved: null,         // 3.40.0：成品地图按 TMX 打开时留着的步骤记录，要改地形时才重放
   resUndo: [], resRedo: [],   // 3.38.0：资源点编辑的撤销 / 重做（{ add, remove, near } 增量） // 3.36.0：画笔操作记录（笔触 / 清空），见 stepBrush
   bakedWalls: null,        // 3.36.0：最近一次完成地图时写进引擎 items 图层的墙体状态
   linkMirror: false,       // 3.36.0：移动出生点时联动镜像玩家
@@ -495,6 +500,14 @@ function closeModal(key = null) {
   return true;
 }
 const modalOpen = () => { const m = $('modal'); return !m.hidden && m.classList.contains('show'); };
+/** 3.40.0：弹窗打开时 Tab 只在弹窗内循环。弹窗标了 aria-modal，但旧版按一次 Tab 焦点就跑到背后的页面上，键盘用户会误触被盖住的按钮 */
+function trapModalTab(e) {
+  const list = [...$('modal').querySelectorAll('button,input,select,textarea,a[href],summary,[tabindex="0"]')].filter(x => !x.disabled && x.getClientRects().length);
+  if (!list.length) { e.preventDefault(); return; }
+  const at = list.indexOf(document.activeElement), edge = e.shiftKey ? 0 : list.length - 1;
+  if (at >= 0 && at !== edge) return;
+  e.preventDefault(); list[e.shiftKey ? list.length - 1 : 0].focus();
+}
 
 /* ------------------------------------------------------------------ 引擎（Web Worker + WASM）管理 */
 class EngineError extends Error {
@@ -1230,6 +1243,7 @@ async function globalUndo() {
   else if (type === 'brush') ok = (await action('undo_brush', true)) !== undefined;
   else if (type === 'resource') ok = (await action('undo_resource', true)) === true;
   if (ok) { S.history.pop(); S.redoHistory.push(type); }
+  else if (S.snapshotEpoch !== S.engineEpoch && canReplay()) { /* 3.40.0：引擎恢复后还能继续撤销，记录留着 */ }
   else if (type === 'resource' ? !S.resUndo.length : type !== 'brush' || !S.brushOps.length || !engineStateUsable('undo_brush')) { S.history.pop(); } // 记录已失效，丢弃避免卡死
   updateUndoButtons();
 }
@@ -1243,6 +1257,7 @@ async function globalRedo() {
   else if (type === 'brush') ok = (await action('redo_brush', true)) !== undefined;
   else if (type === 'resource') ok = (await action('redo_resource', true)) === true;
   if (ok) { S.redoHistory.pop(); S.history.push(type); }
+  else if (S.snapshotEpoch !== S.engineEpoch && canReplay()) { /* 同上 */ }
   else if (type === 'resource' ? !S.resRedo.length : type !== 'brush' || !S.brushRedo.length || !engineStateUsable('redo_brush')) { S.redoHistory.pop(); }
   updateUndoButtons();
 }
@@ -1647,6 +1662,7 @@ function selectSpawn(i, center = false) {
 /* ------------------------------------------------------------------ 快照应用 */
 function setSnapshot(s, { fit = false, fade = false } = {}) {
   if (!s) return;
+  const first = !S.snapshot;
   S.snapshot = s;
   hideDraftCard(); // 3.39.0：画布上已经有地图了，启动时的「继续上次的地图」草稿卡片必须收起，避免之后清空画布时又以旧草稿信息重新冒出来
   const done = s.meta?.completed_step ?? -1;
@@ -1656,7 +1672,9 @@ function setSnapshot(s, { fit = false, fade = false } = {}) {
   if (fade) { S.fadeStart = performance.now(); startTide(s); }
   updateSpawnUI();
   updateSteps(done);
-  if (fit || !S.view.fitted) fitView(); else scheduleRender();
+  /* 3.40.0 修复：只有第一次显示地图或调用方要求时才「适应画布」。旧版用 !S.view.fitted 判断，而它在用户手动缩放 / 平移后也是 false，
+   * 于是放大细调时每画一笔墙、放一个资源点、改一次多边形或撤销一步，视图都会弹回整图（实测 21× → 5.6×）。 */
+  if (fit || first) fitView(); else scheduleRender();
 }
 /* 根据操作类型决定出生点目标数量（修复：旧实现在「海岸线」第 1 步就自动铺满出生点；
  * 随机资源/完成地图会把手动布局补齐到参数数量；撤销/清空出生点被 JS 覆盖层立即还原）。 */
@@ -1808,6 +1826,9 @@ async function applyEngineResult(action, r, label) {
   S.nearResKeys = new Set();
   S.source = 'engine';
   S.snapshotEpoch = S.engineEpoch;
+  // 3.40.0：记下底稿。快速生成的经典地图拿不到引擎内部的高度种子，无法重放
+  if (action === 'run_coastline' || action === 'set_coastline_from_image') { S.stepBase = encodeBase(s); S.stepHeight = null; S.polyMirror = null; S.bakes = []; }
+  else if (action === 'quick_generate') { S.stepBase = null; S.stepHeight = null; S.polyMirror = null; S.bakes = []; }
   if (BAKES_WALLS.has(action)) S.bakedWalls = wallStateSig(s);
   else if (CLEARS_ITEMS.has(action)) S.bakedWalls = null;
   /* 3.38.0 修复（会丢数据）：引擎把一次随机布置的资源点当成一组，删其中一个等于整组删除。3.36.0 加了「只删这一个 / 全部删除」的询问，
@@ -1856,21 +1877,32 @@ async function locked(fn) {
   $('generate').classList.add('loading'); $('fabGenerate')?.classList.add('loading');
   try { return await fn(); }
   catch (e) { if (!(e instanceof EngineError)) { console.error(e); toast('操作失败：' + (e?.message || e), 'error'); } return undefined; } // 引擎错误已在 run() 中提示
-  finally { S.locked = false; $('generate').classList.remove('loading'); $('fabGenerate')?.classList.remove('loading'); }
+  finally { S.locked = false; heldDraft = null; $('generate').classList.remove('loading'); $('fabGenerate')?.classList.remove('loading'); }
 }
 function engineStateUsable(action) {
   if (!ENGINE_STATEFUL.has(action)) return true;
-  if (S.source === 'import') { toast('导入 / 恢复的地图可以编辑出生点和资源点；要改地形、墙体或重新随机布置资源，请先「生成海岸线」或重新生成地图', 'warn', 4200); return false; }
+  if (S.source === 'import' && !S.stepSaved) { toast('导入 / 恢复的地图可以编辑出生点和资源点；要改地形、墙体或重新随机布置资源，请先「生成海岸线」或重新生成地图', 'warn', 4200); return false; }
+  if (S.snapshotEpoch !== S.engineEpoch && canReplay()) { // 3.40.0：有完整步骤记录时可以把引擎恢复到这张地图（恢复的成品、引擎重启或被其他生成占用之后）
+    const msg = '这张地图留有分步记录，恢复分步编辑后就能继续改地形';
+    for (const t of [...$('toastBox').children]) if (t.dataset.msg === msg) t.remove(); // 带按钮的提示不去重，这里自己收掉旧的
+    toast(msg, 'warn', 7000, { action: { label: '恢复分步编辑', fn: () => reviveSteps() } });
+    return false;
+  }
   if (S.source === 'engine' && S.snapshotEpoch !== S.engineEpoch) { toast('引擎状态已被新的生成覆盖（或引擎已重启），这张地图的地形 / 墙体 / 资源分步编辑已失效；出生点仍可编辑、可导出。如需完整编辑请从「① 海岸线」重新开始', 'warn', 5200); return false; }
   return true;
 }
 async function run(action, payload = {}, label = '正在处理…', opts = {}) {
   if (!engineStateUsable(action)) throw new EngineError('engine-state', { cancelled: true });
-  if (action === 'run_height_ocean') await polySyncChain; // 3.38.0：同上，高度计算要用到最新的多边形
+  if (action === 'run_height_ocean') {
+    await polySyncChain; // 3.38.0：同上，高度计算要用到最新的多边形
+    if (payload.seed == null) payload = { ...payload, seed: Math.floor(Math.random() * 100000) }; // 3.40.0：种子改由界面侧随机（范围与引擎相同）并记录，恢复时才能算出同一份高度
+  }
   busy(true, label, opts.stage || '', opts.progress ?? null);
   setStatus(label);
   try {
     const r = await Engine.call(action, payload, opts.transfer);
+    if (action === 'run_height_ocean') { S.stepHeight = { seed: payload.seed, hl: payload.heightLevels, ol: payload.oceanLevels, mag: payload.wallMagnetism || 0, walls: payload.wallMagnetism > 0 ? wallsNow() : null }; S.bakes = []; }
+    else if (action === 'run_finalize') S.bakes = [...S.bakes, wallsNow()];
     await applyEngineResult(action, r, label);
     if (!opts.silent) setStatus((opts.done || label.replace(/^正在/, '').replace(/（.*?）/, '').replace(/…$/, '') + '完成') + (r?.elapsed_ms != null ? `（${(r.elapsed_ms / 1000).toFixed(1)}s）` : ''));
     queueAutoSave();
@@ -1885,8 +1917,7 @@ async function run(action, payload = {}, label = '正在处理…', opts = {}) {
 }
 
 /* ------------------------------------------------------------------ 生成流程 */
-async function blueprint() {
-  const t = intOf('tileset', 1, 5, 5);
+async function blueprint(t = intOf('tileset', 1, 5, 5)) {
   const r = await fetch(`./blueprints/generator_blueprint${t}.tmx`);
   if (!r.ok) throw new Error(`地形模板 ${t} 不存在`);
   return r.text();
@@ -1895,6 +1926,7 @@ function resetEditorState() {
   S.polygons = []; S.drawingPolygon = null; S.selectedPolygonId = null; S.selectedEdgeIndex = null;
   S.polyUndo = []; S.polyRedo = []; S.polygonSeq = 1;
   S.brushOps = []; S.brushRedo = []; S.bakedWalls = null; S.resUndo = []; S.resRedo = [];
+  S.stepBase = null; S.stepHeight = null; S.polyMirror = null; S.bakes = []; S.stepSaved = null; // 3.40.0
   S.spawnAuthority = null; S.teamOverrides.clear(); S.selectedSpawn = -1;
   S.spawnHistory = []; S.spawnRedo = []; S.history = []; S.redoHistory = [];
   S.spawnRev++;
@@ -1912,12 +1944,17 @@ function resetEditorState() {
 /* 3.17.0 修复：生成开始前会先 resetEditorState()，旧版取消或失败后画布仍显示旧地图，但手动指定的队伍、撤销历史、
  * 近家资源点标记、多边形和形态信息都已丢失（实测：玩家 1 的队伍被悄悄改回，撤销栈从 1 步变成 0 步）。
  * 现在开始前拍下这些状态；只要地图本身没有被替换（快照与 TMX 都还是原来的对象），就原样还原。 */
+/* 3.40.0 修复（会丢数据）：换图开始时编辑状态已被清空，而画布和 TMX 还是旧地图。此时系统切后台 / 内存告急（生成大地图时最常见）会触发
+ * 自动保存，草稿里的手动队伍、多边形、近家资源标记和配方码就被空值覆盖。现在开始前留一份完整载荷，新 TMX 就位之前的保存都用它。 */
+let heldDraft = null;
 function captureEditorState() {
+  heldDraft = S.lastTmx ? { tmx: S.lastTmx, payload: { ...projectPayload(), thumb: mapThumb(160) } } : null;
   return {
     snapshot: S.snapshot, lastTmx: S.lastTmx,
     polygons: S.polygons, drawingPolygon: S.drawingPolygon, selectedPolygonId: S.selectedPolygonId, selectedEdgeIndex: S.selectedEdgeIndex,
     polyUndo: S.polyUndo, polyRedo: S.polyRedo, polygonSeq: S.polygonSeq,
     brushOps: S.brushOps, brushRedo: S.brushRedo, bakedWalls: S.bakedWalls, resUndo: S.resUndo, resRedo: S.resRedo,
+    stepBase: S.stepBase, stepHeight: S.stepHeight, polyMirror: S.polyMirror, bakes: S.bakes, stepSaved: S.stepSaved, // 3.40.0
     spawnAuthority: S.spawnAuthority, teamOverrides: new Map(S.teamOverrides), selectedSpawn: S.selectedSpawn,
     spawnHistory: S.spawnHistory, spawnRedo: S.spawnRedo, history: S.history, redoHistory: S.redoHistory,
     randomResourceKeys: new Set(S.randomResourceKeys), importedDepth: S.importedDepth, nearResKeys: S.nearResKeys, mapShape: S.mapShape,
@@ -1996,8 +2033,10 @@ const hasManualWork = () => !!S.snapshot && (S.history.length > 0 || S.spawnHist
 /** 分步编辑时反复点「生成海岸线」挑形状很常见，不该每次都问：画过墙体 / 多边形，或出生点、资源点的操作超过「各随机布置一次」才算动过手 */
 const hasHandEdits = () => !!S.snapshot && (S.brushOps.length > 0 || S.polygons.length > 0 || S.history.filter(t => t === 'spawn' || t === 'resource').length > 2);
 async function backupCurrent() {
-  if (!S.lastTmx) return false;
+  const steps = mapUnfinished() && canReplay() && hasHandEdits(); // 3.40.0：没完成但动过手的地图，连同分步进度一起备份（其中仍带着上一张完整地图的 TMX）
+  if (!S.lastTmx && !steps) return false;
   try {
+    if (steps) { await ProjectStore.put('previous', projectPayload()); updatePrevButton(true); return true; }
     /* 3.38.0：分步编辑到一半时，手里的 TMX 属于上一张完整地图，开始分步时已经带着出生点一起备份过（见 stashCurrent）。
      * 这时再备份只能存下不含出生点的残缺版本，会把那份完整备份盖掉，所以沿用它。 */
     if (mapUnfinished() && (await ProjectStore.get('previous').catch(() => null))?.tmx) return true;
@@ -2011,9 +2050,16 @@ async function backupCurrent() {
  * 1.5 秒后自动保存又把草稿盖掉，原来的地图就找不回来了。「新旧对比」里的「换回上一张」也因此会换回一张更早的、与对比图不同的地图。
  * 现在这些入口都先取一份载荷，换图成功后才写入「上一张地图」；失败时不动原来的备份。 */
 async function stashCurrent(next = null) {
-  if (!S.lastTmx || mapUnfinished()) return null;
+  if (mapUnfinished()) return canReplay() && hasHandEdits() ? projectPayload() : null; // 3.40.0：见 backupCurrent
+  if (!S.lastTmx) return null;
   if (next && sameBytes(next, S.lastTmx) && !S.unitsDirty) return null; // 重新载入同一张地图：不必占用备份位
   try { if (S.unitsDirty) await syncTmxUnits(); return projectPayload(); } catch (e) { console.warn('备份当前地图失败', e); return null; }
+}
+/* 3.40.0 修复（会丢数据）：备份只能存 TMX。画布上有还没写进 TMX 的手动编辑时（分步编辑到一半，或完成后又画了墙），导入 / 恢复 / 找回 /
+ * 图片导入 / 择优生成会让这些编辑彻底消失，而旧版只有「重新生成海岸线」会先问一句。现在这些入口统一先确认；返回 true 表示可以继续。 */
+async function confirmDropEdits() {
+  if (S.source !== 'engine' || !(mapUnfinished() || S.tmxDirty) || !hasHandEdits() || canReplay()) return true; // 3.40.0：能重放的地图会连同进度一起备份，不必打扰
+  return uiConfirm('放弃当前地图的改动？', '当前地图有手动编辑还没有写进 TMX，无法备份；继续后这些改动会丢失，而且无法找回。可以先取消，完成地图后再操作。', '放弃并继续', true);
 }
 async function commitStash(payload) {
   if (!payload) return {};
@@ -2024,13 +2070,14 @@ const sameBytes = (a, b) => { if (!a || !b || a.length !== b.length) return fals
 function updatePrevButton(has) {
   const b = $('projectPrev'); if (!b) return;
   if (typeof has === 'boolean') { b.disabled = !has; return; }
-  ProjectStore.get('previous').then(p => { b.disabled = !p?.tmx; }).catch(() => { b.disabled = true; });
+  ProjectStore.get('previous').then(p => { b.disabled = !hasMap(p); }).catch(() => { b.disabled = true; });
 }
 async function restorePrevious() {
   await locked(async () => {
     try {
       const prev = await ProjectStore.get('previous').catch(() => null);
-      if (!prev?.tmx) { toast('没有可找回的上一张地图'); updatePrevButton(false); return; }
+      if (!hasMap(prev)) { toast('没有可找回的上一张地图'); updatePrevButton(false); return; }
+      if (!await confirmDropEdits()) return;
       busy(true, '正在找回上一张地图…', '', null, { cancellable: false });
       const cur = await stashCurrent();
       await restoreProject(prev, '上一张地图');
@@ -2058,9 +2105,9 @@ async function generate() {
 /** 当前地图有手动编辑时先问一句；返回 true 表示可以覆盖 */
 async function confirmOverwrite() {
   if (hasManualWork()) {
-    const safe = !!S.lastTmx;
+    const safe = !!S.lastTmx || canReplay();
     const c = await uiChoice('重新生成地图？', `当前地图包含手动编辑（出生点 / 墙体 / 多边形等），重新生成会覆盖它们。<br>${safe ? '生成前会自动备份当前地图，之后可在「项目 / 恢复」里<b>找回上一张地图</b>。' : '这张地图尚未生成 TMX，<b>无法备份</b>，覆盖后不可找回。'}`,
-      [{ key: 'cancel', label: '取消' }, { key: 'export', label: '先导出当前地图', hidden: !safe }, { key: 'go', label: safe ? '备份并重新生成' : '覆盖并重新生成', primary: safe, danger: !safe }].filter(b => !b.hidden));
+      [{ key: 'cancel', label: '取消' }, { key: 'export', label: '先导出当前地图', hidden: !S.lastTmx }, { key: 'go', label: safe ? '备份并重新生成' : '覆盖并重新生成', primary: safe, danger: !safe }].filter(b => !b.hidden));
     if (c === 'export') { await exportPair(); return false; }
     if (c !== 'go') return false;
   }
@@ -2245,6 +2292,9 @@ async function stepBrush(dir, fromGlobal) {
     r = await run('draw_brush_walls', strokes[strokes.length - 1], label, { done: '已恢复清空前的墙体' });
   }
   from.pop(); to.push(op);
+  // 3.40.0：引擎撤销时按「当前」对称方式把剩下的笔触全部重画，重做也按当前方式画，记录同步更新
+  const m = S.snapshot?.meta?.mirroring;
+  for (const o of undo ? S.brushOps : [op]) if (o.stroke) o.m = m;
   if (!fromGlobal) syncLocal('brush', dir);
   return r;
 }
@@ -2263,6 +2313,7 @@ async function syncSpawnsToEngine() {
   } catch (e) { busy(false); throw e; }
 }
 async function runFinalize() {
+  if (S.stepSaved && !engineStateUsable('run_finalize')) return; // 3.40.0
   if (!S.snapshot || S.source !== 'engine') { toast('请先生成高度与海洋', 'warn'); return; }
   if ((S.snapshot.meta?.completed_step ?? -1) < 2 && !getMatrix('height_map')) { toast('请先完成「③ 高度与海洋」步骤', 'warn'); return; }
   setStep(5);
@@ -2285,13 +2336,16 @@ async function confirmReplaceImportedDepth(what) {
   if (ok) { S.importedDepth = false; toast(`可以开始${what === '绘制多边形' ? '点击地图绘制多边形' : '使用画笔'}了`, 'info'); }
   return ok;
 }
+function showHillMode(m) {
+  S.hillMode = m;
+  $('brushMode').classList.toggle('active', m === 'brush'); $('polygonMode').classList.toggle('active', m === 'polygon');
+  $('brushControls').hidden = m !== 'brush'; $('polygonControls').hidden = m !== 'polygon';
+}
 function syncImportedDepthUI(snap) {
   const has = snap?.meta?.hill_drawing_mode === 'polygon' && !S.polygons.length;
   S.importedDepth = has;
   if (!has) return;
-  S.hillMode = 'polygon';
-  $('brushMode').classList.remove('active'); $('polygonMode').classList.add('active');
-  $('brushControls').hidden = true; $('polygonControls').hidden = false;
+  showHillMode('polygon');
   if (S.mode === 'wizard' && S.tool === 'brush') setTool('polygon', false);
   updatePolygonInfo();
 }
@@ -2310,12 +2364,14 @@ async function applyPolygonsNow() {
   try {
     const r = await Engine.call('update_polygons', { polygons: S.polygons.map(p => ({ id: p.id, vertices: p.vertices, edgeGaps: p.edgeGaps, closed: p.closed })) });
     // 修复：旧实现直接 setSnapshot，Rust 快照中没有 JS 出生点，导致编辑多边形后出生点从画面消失
+    S.polyMirror = r.snapshot?.meta?.mirroring || 'none'; // 3.40.0
     await applyEngineResult('update_polygons', r, '多边形');
     queueAutoSave();
   } catch (e) { if (!e.cancelled) toast('多边形同步失败：' + e.message, 'error'); }
 }
 async function undoPolygonLocal(fromGlobal = false) {
   if (!S.polyUndo.length) { toast('没有可撤销的多边形'); return false; }
+  if ((S.source === 'engine' || S.stepSaved) && !engineStateUsable('update_polygons')) return false; // 3.40.0：引擎失效时不能只改画布
   if (!fromGlobal) syncLocal('polygon', 'undo');
   S.polyRedo.push(clonePolys()); S.polygons = S.polyUndo.pop();
   S.selectedPolygonId = null; S.selectedEdgeIndex = null;
@@ -2324,6 +2380,7 @@ async function undoPolygonLocal(fromGlobal = false) {
 }
 async function redoPolygonLocal(fromGlobal = false) {
   if (!S.polyRedo.length) { toast('没有可重做的多边形'); return false; }
+  if ((S.source === 'engine' || S.stepSaved) && !engineStateUsable('update_polygons')) return false;
   if (!fromGlobal) syncLocal('polygon', 'redo');
   S.polyUndo.push(clonePolys()); S.polygons = S.polyRedo.pop();
   S.selectedPolygonId = null; S.selectedEdgeIndex = null;
@@ -2334,6 +2391,7 @@ async function clearPolygonsLocal() {
   if (!S.polygons.length && !S.drawingPolygon) return;
   // 3.38.0 修复：只有画到一半的多边形时，旧版仍会压入一条撤销记录，之后按一次 Ctrl+Z 毫无反应
   if (!S.polygons.length) { S.drawingPolygon = null; updatePolygonInfo(); scheduleRender(); return; }
+  if ((S.source === 'engine' || S.stepSaved) && !engineStateUsable('update_polygons')) return;
   pushPolyUndo(); S.polygons = []; S.drawingPolygon = null; S.selectedPolygonId = null; S.selectedEdgeIndex = null;
   await applyPolygons(); updatePolygonInfo(); scheduleRender();
 }
@@ -2341,6 +2399,7 @@ async function clearPolygonsLocal() {
 function closeDrawingPolygon() {
   const dp = S.drawingPolygon; if (!dp) return false;
   if (dp.vertices.length < 3) { toast('至少需要 3 个顶点才能闭合', 'info'); return false; }
+  if (!engineStateUsable('update_polygons')) { S.drawingPolygon = null; updatePolygonInfo(); scheduleRender(); return false; } // 3.40.0：画到一半引擎重启
   dp.closed = true; dp.edgeGaps = new Array(dp.vertices.length).fill(false);
   pushPolyUndo(); S.polygons.push(dp); S.selectedPolygonId = dp.id; S.drawingPolygon = null;
   applyPolygons(); toast('多边形已闭合', 'success');
@@ -2358,6 +2417,8 @@ function undoPolygonVertex() {
 function polygonClickAt(p) {
   if (!S.drawingPolygon) {
     if (S.polygons.length) { selectPolygon(p); if (S.selectedPolygonId !== null) return; }
+    // 3.40.0 修复：导入 / 恢复的地图或引擎失效后没有可写的引擎状态。旧版照样能画、提示「多边形已闭合」，但图形只留在画布上，导出文件里没有
+    if (!engineStateUsable('update_polygons')) return;
     if (S.importedDepth) { confirmReplaceImportedDepth('绘制多边形'); return; }
     S.drawingPolygon = { id: S.polygonSeq++, vertices: [[p.row, p.col]], edgeGaps: [], closed: false };
     updatePolygonInfo(); scheduleRender(); return;
@@ -2371,6 +2432,29 @@ function polygonClickAt(p) {
     if (last[0] !== p.row || last[1] !== p.col) dp.vertices.push([p.row, p.col]);
   }
   updatePolygonInfo(); scheduleRender();
+}
+/* 3.40.0：多边形顶点可以直接拖动。旧版点歪一个点只能删掉整个多边形重画（或画到一半时逐点退回）。
+ * 正在画时只认正在画的那个；否则选中的多边形优先，再找其他多边形。返回 { id, i } 或 null */
+function polygonVertexNear(cell, px) {
+  if (!cell) return null;
+  const rad = Math.max(0.75, px / S.view.zoom), list = S.drawingPolygon ? [S.drawingPolygon] : S.polygons;
+  let best = null, bd = Infinity;
+  for (const p of list) p.vertices.forEach(([r, c], i) => {
+    const d = Math.hypot(r + 0.5 - cell.y, c + 0.5 - cell.x); if (d > rad) return;
+    const w = d - (p.id === S.selectedPolygonId ? rad : 0); if (w < bd) { bd = w; best = { id: p.id, i }; }
+  });
+  return best;
+}
+/** 把一个顶点移到新位置；画好的多边形记一步撤销并同步到引擎，正在画的只改画布 */
+function movePolygonVertex({ id, i }, to) {
+  const drawing = S.drawingPolygon?.id === id, p = drawing ? S.drawingPolygon : S.polygons.find(x => x.id === id), v = p?.vertices[i];
+  if (!v || (v[0] === to.row && v[1] === to.col)) return false;
+  if (p.vertices.some((q, k) => k !== i && q[0] === to.row && q[1] === to.col)) { toast('这里已经是同一个多边形的另一个顶点', 'warn'); return false; }
+  if (!drawing) { if (!guard() || !engineStateUsable('update_polygons')) return false; pushPolyUndo(); }
+  p.vertices[i] = [to.row, to.col];
+  if (!drawing) { S.selectedPolygonId = id; S.selectedEdgeIndex = null; applyPolygons(); setStatus('已移动多边形顶点'); }
+  updatePolygonInfo(); scheduleRender();
+  return true;
 }
 function selectPolygon(p) {
   let best = null, bestD = Infinity;
@@ -2401,12 +2485,13 @@ function updatePolygonInfo() {
 }
 async function toggleGap() {
   if (S.selectedPolygonId == null || S.selectedEdgeIndex == null) { toast('请先点击多边形的边进行选择'); return; }
-  const p = S.polygons.find(x => x.id === S.selectedPolygonId); if (!p) return;
+  const p = S.polygons.find(x => x.id === S.selectedPolygonId); if (!p || !engineStateUsable('update_polygons')) return; // 3.40.0
   pushPolyUndo(); p.edgeGaps[S.selectedEdgeIndex] = !p.edgeGaps[S.selectedEdgeIndex];
   S.selectedEdgeIndex = null; await applyPolygons(); updatePolygonInfo(); scheduleRender();
 }
 async function deleteSelectedPolygon() {
   if (S.selectedPolygonId == null) { toast('请先选中一个多边形'); return; }
+  if ((S.source === 'engine' || S.stepSaved) && !engineStateUsable('update_polygons')) return;
   pushPolyUndo(); S.polygons = S.polygons.filter(p => p.id !== S.selectedPolygonId);
   S.selectedPolygonId = null; S.selectedEdgeIndex = null; await applyPolygons(); updatePolygonInfo(); scheduleRender();
 }
@@ -2847,26 +2932,28 @@ function drawPolygons(ctx) {
   const z = S.view.zoom;
   for (const p of all) {
     if (!p.vertices.length) continue;
-    const sel = p.id === S.selectedPolygonId;
+    const sel = p.id === S.selectedPolygonId, dv = drag?.type === 'vertex' && !drag.cancelled && drag.target && drag.vertex.id === p.id ? drag : null;
+    const vs = dv ? p.vertices.map((v, i) => i === dv.vertex.i ? [dv.target.row, dv.target.col] : v) : p.vertices, hot = dv ? dv.vertex.i : !drag && hoverVertex?.id === p.id ? hoverVertex.i : -1; // 3.40.0：拖动中的预览
     ctx.beginPath();
-    p.vertices.forEach(([r, c], i) => { const [x, y] = toScreen(r, c); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    vs.forEach(([r, c], i) => { const [x, y] = toScreen(r, c); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
     if (p === S.drawingPolygon && hoverCell && validCell(hoverCell)) { const [x, y] = toScreen(hoverCell.row, hoverCell.col); ctx.lineTo(x, y); }
     if (p.closed && p.vertices.length > 2) { ctx.closePath(); ctx.fillStyle = sel ? 'rgba(66,153,225,.16)' : 'rgba(45,212,191,.08)'; ctx.fill(); }
     ctx.strokeStyle = sel ? '#58a6ff' : '#37d39b'; ctx.lineWidth = clamp(z * 0.18, 1.5, 5); ctx.stroke();
     for (let i = 0; i < p.vertices.length; i++) {
-      const [r, c] = p.vertices[i], [x, y] = toScreen(r, c);
+      const [r, c] = vs[i], [x, y] = toScreen(r, c);
       if (p.closed && p.edgeGaps?.[i]) {
-        const [x2, y2] = toScreen(...p.vertices[(i + 1) % p.vertices.length]);
+        const [x2, y2] = toScreen(...vs[(i + 1) % vs.length]);
         ctx.save(); ctx.strokeStyle = '#ffbd5a'; ctx.lineWidth = clamp(z * 0.22, 2, 6); ctx.setLineDash([6, 5]);
         ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x2, y2); ctx.stroke(); ctx.restore();
       }
       if (sel && S.selectedEdgeIndex === i && p.closed) {
-        const [x2, y2] = toScreen(...p.vertices[(i + 1) % p.vertices.length]);
+        const [x2, y2] = toScreen(...vs[(i + 1) % vs.length]);
         ctx.save(); ctx.strokeStyle = '#fff'; ctx.lineWidth = clamp(z * 0.3, 3, 7); ctx.globalAlpha = 0.6;
         ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x2, y2); ctx.stroke(); ctx.restore();
       }
       ctx.fillStyle = i === 0 ? '#ffd45c' : sel ? '#58a6ff' : '#37d39b';
-      ctx.beginPath(); ctx.arc(x, y, clamp(z * 0.35, 3, 7), 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(x, y, clamp(z * 0.35, 3, 7) + (i === hot ? 3 : 0), 0, Math.PI * 2); ctx.fill();
+      if (i === hot) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke(); }
     }
   }
 }
@@ -3175,7 +3262,7 @@ function setStep(i, scroll = true) {
 const TOOL_TIPS = {
   pan: '<b>拖动</b>平移 · <b>双指/滚轮</b>缩放 · <b>点出生点</b>选中 · <b>拖出生点</b>移动 · <b>右键/长按</b>删除',
   brush: '<b>拖动</b>绘制墙体 · <b>双指</b>平移缩放 · <b>中键</b>平移 · 画笔大小在侧栏调整',
-  polygon: '<b>点击</b>添加顶点 · <b>点起点 / Enter</b>闭合 · <b>Backspace</b>退回一点 · <b>点边</b>选择 · <b>Esc</b>取消',
+  polygon: '<b>点击</b>添加顶点 · <b>点起点 / Enter</b>闭合 · <b>Backspace</b>退回一点 · <b>拖顶点</b>移动 · <b>点边</b>选择 · <b>Esc</b>取消',
   cc: '<b>点击</b>放置出生点（自动镜像） · <b>拖动</b>出生点移动 · <b>右键/长按</b>删除',
   resource: '<b>点击</b>放置资源点（自动镜像） · <b>右键/长按</b>删除附近资源'
 };
@@ -3192,6 +3279,7 @@ function setTool(tool, fromUser = true) {
     if (tool === 'resource') { S.step = 4; $('resManual').classList.add('active'); $('resRandom').classList.remove('active'); }
     updateSteps();
   }
+  if (hoverVertex) { hoverVertex = null; $('map').classList.remove('on-vertex'); }
   if (tool !== 'polygon' && S.drawingPolygon) { S.drawingPolygon = null; updatePolygonInfo(); }
   scheduleRender();
 }
@@ -3307,12 +3395,12 @@ function drawMeasure(ctx) {
   };
   if (!m.b) {
     // 只有起点：脉冲环提示再点一下
-    const ph = (performance.now() % 1200) / 1200;
+    const still = reduceMotion(), ph = still ? 0.3 : (performance.now() % 1200) / 1200; // 3.40.0：减少动态效果时画成静态，不再每 50ms 重绘整张画布
     ctx.beginPath(); ctx.arc(ax, ay, 8 + ph * 14, 0, Math.PI * 2); ctx.strokeStyle = `rgba(255,212,92,${(1 - ph) * 0.8})`; ctx.lineWidth = 2; ctx.stroke();
     dot(ax, ay, 'A', '#ffd45c');
     chip(ax, ay, [m.a.label ? `${m.a.label} · 再点一个点` : '再点一个点'], ['#ffd45c']);
     ctx.restore();
-    if (!document.hidden) { clearTimeout(pulseLoop); pulseLoop = setTimeout(scheduleRender, 50); }
+    if (!still && !document.hidden) { clearTimeout(pulseLoop); pulseLoop = setTimeout(scheduleRender, 50); }
     return;
   }
   const [bx, by] = toScreen(m.b.r, m.b.c);
@@ -3337,7 +3425,7 @@ function drawMeasure(ctx) {
  * 长按删除后抬手仍会落一笔；点出生点列表会静默切换为「放置出生点」工具。
  */
 const pointers = new Map();
-let drag = null, pinch = null, longPressTimer = null, hoverCell = null, spaceHeld = false;
+let drag = null, pinch = null, longPressTimer = null, hoverCell = null, hoverVertex = null, spaceHeld = false;
 function clearLongPress() { if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; } }
 function pdist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 let lastCoordText = '';
@@ -3357,7 +3445,10 @@ function beginGesture(e) {
     if (idx >= 0) { g.type = 'spawn'; g.index = idx; return g; }
   }
   if (tool === 'brush' && validCell(cell)) { g.type = 'paint'; g.points = [[cell.row, cell.col]]; return g; }
-  if (tool === 'polygon') { g.type = 'tap-polygon'; return g; }
+  if (tool === 'polygon') {
+    g.vertex = polygonVertexNear(cell, g.touch ? 20 : 11); // 3.40.0：从顶点开始拖 = 移动顶点；没有移动仍按点击处理
+    g.type = g.vertex ? 'vertex' : 'tap-polygon'; return g;
+  }
   if (tool === 'cc' || tool === 'resource') { g.type = 'tap-place'; return g; }
   g.type = 'tap-pan';
   return g;
@@ -3423,7 +3514,7 @@ function dropResOps() {
 async function recordRes(fn, withNear = false) {
   const all = withNear || resDirect(), list = () => all ? (S.snapshot?.resource_positions || []).map(p => [p[0], p[1]]) : engineResourcePoints();
   const before = list(), nearBefore = new Set(S.nearResKeys);
-  if ((await fn()) === false) return null;
+  if ((await fn()) === false) return null; // fn 返回 false = 没有改成，不记撤销
   const after = list(), kb = new Set(before.map(keyOf)), ka = new Set(after.map(keyOf));
   const add = after.filter(p => !kb.has(keyOf(p))), remove = before.filter(p => !ka.has(keyOf(p)));
   if (!add.length && !remove.length) return null;
@@ -3436,7 +3527,7 @@ async function patchResources(add, remove, near = new Set()) {
   const gone = new Set(remove.map(keyOf)), stay = (s.resource_positions || []).filter(q => !gone.has(keyOf(q)));
   add = add.filter(p => stay.every(q => cheb(p, q) >= 3)); // 重做 / 撤销时位置可能已被别的资源点占用
   let onUnit = false;
-  if (S.lastTmx) {
+  if (S.lastTmx && !mapUnfinished()) { // 3.40.0：未完成的地图只改画布（见 mutateTmx）
     const r = await mutateTmx(async src => {
       let cur = src, changed = false;
       for (const [fn, pts] of [[patchTmxItemsRemove, remove], [patchTmxItems, add]]) {
@@ -3614,7 +3705,7 @@ async function commitStroke(points) {
     try {
       const stroke = { points: compactStroke(points, S.brushSize), value: S.brushErasing ? 0 : S.brushValue, brush_size: S.brushSize };
       await run('draw_brush_walls', stroke, '正在绘制墙体…', { silent: true });
-      pushBrushOp({ stroke });
+      pushBrushOp({ stroke, m: S.snapshot?.meta?.mirroring }); // 3.40.0：m = 这一笔落下时的对称方式
       setStatus(S.brushErasing ? '已擦除墙体' : S.brushValue === 2 ? '已绘制缺口' : '已绘制墙体');
     } catch { /* 已提示 */ }
   });
@@ -3638,6 +3729,7 @@ function endGesture(g, e) {
       if (g.moved || !validCell(cell)) return;
       if (S.tool === 'cc') placeSpawnAt(cell); else placeResourceAt(cell);
       return;
+    case 'vertex': if (g.moved) { if (g.target) movePolygonVertex(g.vertex, g.target); scheduleRender(); return; } // 没有移动：落到下面按点击处理
     case 'tap-polygon': if (!g.moved && validCell(cell)) polygonClickAt(cell); return;
     case 'tap-pan': if (!g.moved && S.selectedSpawn >= 0) selectSpawn(-1); return;
   }
@@ -3703,7 +3795,9 @@ function bindCanvas() {
     const cell = cellFromPoint(e.clientX, e.clientY);
     updateCoord(cell);
     if (!pointers.has(e.pointerId)) {
-      if (e.pointerType === 'mouse' && S.snapshot) { const k = cell ? keyOf([cell.row, cell.col]) : ''; if (k !== (hoverCell ? keyOf([hoverCell.row, hoverCell.col]) : '')) { hoverCell = cell; scheduleRender(); } }
+      if (e.pointerType === 'mouse' && S.snapshot) {
+        const v = S.tool === 'polygon' ? polygonVertexNear(cell, 11) : null; // 3.40.0：悬停在顶点上时放大显示，光标变成「可拖动」
+        if ((v ? v.id + ':' + v.i : '') !== (hoverVertex ? hoverVertex.id + ':' + hoverVertex.i : '')) { hoverVertex = v; canvas.classList.toggle('on-vertex', !!v); scheduleRender(); } const k = cell ? keyOf([cell.row, cell.col]) : ''; if (k !== (hoverCell ? keyOf([hoverCell.row, hoverCell.col]) : '')) { hoverCell = cell; scheduleRender(); } }
       return;
     }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -3726,13 +3820,21 @@ function bindCanvas() {
       const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null;
       for (const ev of (evs && evs.length ? evs : [e])) {
         const c2 = cellFromPoint(ev.clientX, ev.clientY);
-        if (validCell(c2)) appendStrokeCell(g.points, c2.row, c2.col);
+        /* 3.40.0 修复：笔画拖出地图、从另一处再进来时另起一段。旧版把出口和入口直接连成一道墙（60 格地图上绕一圈凭空多出 84 格）。
+         * 贴边抖动（离出口很近就回来）仍然补上，不在墙上留缺口。 */
+        if (!validCell(c2)) { g.out = true; continue; }
+        const last = g.points[g.points.length - 1];
+        if (g.out && last && cheb(last, [c2.row, c2.col]) > Math.max(3, S.brushSize)) g.points.push([c2.row, c2.col]);
+        else appendStrokeCell(g.points, c2.row, c2.col);
+        g.out = false;
       }
       scheduleRender();
     } else if (g.type === 'measure') {
       if (g.moved && validCell(cell)) measureDragTo(g.start, cell, false);
     } else if (g.type === 'spawn') {
       if (g.moved && validCell(cell)) { g.target = { row: cell.row, col: cell.col }; g.link = linkActive(e.shiftKey); scheduleRender(); }
+    } else if (g.type === 'vertex') {
+      if (g.moved && cell) { const [rows, cols] = dims(); g.target = { row: clamp(cell.row, 0, rows - 1), col: clamp(cell.col, 0, cols - 1) }; scheduleRender(); } // 拖出地图时停在边上
     } else if (g.moved && g.type !== 'context') {
       S.view.x += e.clientX - g.lx; S.view.y += e.clientY - g.ly; S.view.fitted = false;
       scheduleRender();
@@ -3767,7 +3869,7 @@ function bindCanvas() {
   };
   canvas.addEventListener('pointerup', up);
   canvas.addEventListener('pointercancel', up);
-  canvas.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && hoverCell) { hoverCell = null; updateCoord(null); scheduleRender(); } });
+  canvas.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && hoverCell) { hoverCell = null; hoverVertex = null; updateCoord(null); scheduleRender(); } });
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
     const r = canvas.getBoundingClientRect();
@@ -4087,6 +4189,7 @@ async function importFile(file) {
   if (/\.json$/i.test(file.name) || file.type === 'application/json') { await importProjectFile(file); return; }
   await locked(async () => {
     try {
+      if (!await confirmDropEdits()) return;
       busy(true, '正在导入 TMX…', file.name, null, { cancellable: false });
       const bytes = new Uint8Array(await file.arrayBuffer()), stash = await stashCurrent(bytes);
       const t = await loadTmxBytes(bytes, file.name), back = await commitStash(stash);
@@ -4549,7 +4652,11 @@ async function verifySpawnMapping(tmx, positions) {
 /* 3.15.0 修复：CAS 只比较 TMX 字节对象，不比较「是哪张地图」。补丁计算期间若换成了另一张地图（生成 / 恢复历史 / 导入），
  * 旧版会把「在 (r,c) 清零 / 写入资源池」的补丁在新地图的 TMX 上重做一遍——新地图的 Items 图层被凭空挖掉一块或多出一个资源池。
  * 现在补丁绑定到开始时的快照对象，快照被替换就放弃（返回 null），只在同一张地图内重做。 */
+/* 3.40.0 修复（会改坏上一张地图）：分步生成到一半时，S.lastTmx 仍是上一张完整地图的 TMX（见 mapUnfinished），画布却已经是新地图。
+ * 出生点写回早有这层判断，资源点补丁没有：在未完成的地图上点「补齐近家资源」，新地图的资源池会被写进上一张地图
+ * （实测 14 → 21 个），之后「载入上一张完整地图」或恢复草稿拿到的就是被改坏的文件。未完成的地图没有自己的 TMX，直接放弃补丁。 */
 async function mutateTmx(patchFn) {
+  if (mapUnfinished()) return null;
   const owner = S.snapshot;
   for (let i = 0; i < 4; i++) {
     const src = S.lastTmx;
@@ -4870,11 +4977,12 @@ async function autoApplyNearSpawnResources({ toastOnNone = false, silent = false
   const { added, tier } = planNearSpawnResources(S.snapshot, spawns);
   S.nearResKeys = new Set([...S.nearResKeys, ...added.map(a => keyOf(a.p))]);
   if (added.length) markResPop(added.map(a => a.p));
+  let written = !S.lastTmx || mapUnfinished(); // 3.40.0：false = 没能写进 TMX，调用方据此不记撤销
   if (added.length && S.lastTmx) {
     try {
       const pts = added.map(a => a.p);
       const r = await mutateTmx(src => patchTmxItems(src, pts)) || { changed: false };
-      if (r.changed) { /* mutateTmx 已写回 */ }
+      if (r.changed) written = true; // mutateTmx 已写回
       else if (r.noPool && !silent) toast('该地图瓦片集没有资源池贴图信息，近家资源点只在画布上可见，不会写入导出的 TMX', 'warn', 5600);
       else if (r.missing && !silent) toast('该 TMX 没有 Items 图层，近家资源点无法写入导出文件', 'warn', 5200);
     } catch (e) { console.warn('近家资源点写入 TMX 失败', e); if (!silent) toast('近家资源点已加入画布，但写入 TMX 失败：' + e.message, 'warn', 5200); }
@@ -4888,13 +4996,23 @@ async function autoApplyNearSpawnResources({ toastOnNone = false, silent = false
     }
     scheduleRender();
   } else if (toastOnNone) toast('每个出生点周边已有足够的资源点，无需新增', 'info');
-  return { added: added.length, tier };
+  return { added: added.length, tier, written };
 }
 /** 手动按钮：导入的地图默认不会自动跑一遍（避免覆盖别人手摆的地图意图），这里显式补齐一次 */
 async function fillNearSpawnResourcesManual() {
   if (!S.snapshot) { toast('请先生成或导入地图', 'warn'); return; }
   if (!currentSpawns().length) { toast('当前地图没有出生点', 'warn'); return; }
-  await locked(() => autoApplyNearSpawnResources({ toastOnNone: true }));
+  /* 3.40.0 修复：① 旧版不进撤销栈，一次加几十个点只能逐个删；② 起始建造者可能正站在新资源池上（实测 72 个新点压住 6 个建造者），
+   * 标记出生点待写回，导出 / 保存前会按同一规则给建造者另找位置。没能写进 TMX 时（第三方地图缺贴图）不记撤销，否则撤销会一直失败。 */
+  await locked(async () => {
+    const op = await recordRes(async () => {
+      const r = await autoApplyNearSpawnResources({ toastOnNone: true });
+      return r.added && r.written;
+    }, true);
+    if (!op) return;
+    if (S.lastTmx) { S.unitsDirty = true; S.slotVerified = null; }
+    updateSpawnUI(); queueAutoSave();
+  });
 }
 /** 删除单个 JS 侧放置的近家资源点：不经过引擎（引擎根本不知道这些点存在），直接改快照 + 修补 TMX，
  *  并通过 Toast 自带的「撤销」按钮还原（避免为这个小功能单独接入全局撤销栈，牵动既有的历史记录逻辑）。 */
@@ -5018,7 +5136,8 @@ function shareAction() {
 }
 function sanitizeName(s) {
   // 3.4.0：去掉首尾点号（Android 文件系统会拒绝 / 改名，TMX 与 _map.png 不再同名成对）
-  return String(s || '').replace(/\.tmx$/i, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim().replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 80);
+  return String(s || '').replace(/\.tmx$/i, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim().replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 80)
+    .replace(/[\ud800-\udbff]$/, '').replace(/[.\s]+$/, ''); // 3.40.0 修复：截断不能切开表情符号，否则 PC 版编码文件名时抛出「URI malformed」，导出失败
 }
 /** TMX 实际写入的文件名（去掉 .tmx）；拿不到（等待权限 / 浏览器下载）时用原名 */
 function pairedBase(saved, base) {
@@ -5042,21 +5161,22 @@ async function finishRemainingSteps() {
 async function prepareTmxForExport() {
   if (!S.lastTmx) { toast('请先生成或导入地图', 'warn'); return null; }
   if (mapUnfinished()) {
-    const done = S.snapshot.meta?.completed_step ?? -1, alive = S.snapshotEpoch === S.engineEpoch;
+    const done = S.snapshot.meta?.completed_step ?? -1, alive = S.snapshotEpoch === S.engineEpoch || canReplay();
     const buttons = [{ key: 'cancel', label: '取消' }, { key: 'reload', label: '载入上一张完整地图' }];
     if (alive) buttons.push({ key: 'finish', label: '补完剩余步骤并导出', primary: true });
     const c = await uiChoice('地图尚未完成', `画布上的地图是分步生成到一半的（已完成到「${STEP_NAMES[Math.max(0, done)]}」），还没有对应的 TMX。<br>现有的 TMX 属于<b>上一张完整地图</b>，与画布不同，直接导出会得到另一张地图。${alive ? '<br>可以一键补完剩余步骤（高度、出生点、资源点按当前参数自动生成），或载入上一张完整地图后再导出。' : '<br>引擎状态已失效，无法继续补完这张地图；可以载入上一张完整地图后再导出。'}`, buttons);
     if (!c || c === 'cancel') return null;
-    if (c === 'finish') { if (!(await finishRemainingSteps())) return null; }
+    if (c === 'finish') { if (!(await ensureEngineSteps()) || !(await finishRemainingSteps())) return null; }
     else { await loadTmxBytes(S.lastTmx.slice(), exportBaseName() + '.tmx'); if (!S.lastTmx) return null; toast('已载入上一张完整地图', 'info'); }
   }
   if (S.tmxDirty && S.source === 'engine') {
-    const alive = S.snapshotEpoch === S.engineEpoch && getMatrix('height_map');
+    const alive = (S.snapshotEpoch === S.engineEpoch || canReplay()) && getMatrix('height_map');
     const buttons = [{ key: 'cancel', label: '取消' }, { key: 'old', label: '导出旧版 TMX' }];
     if (alive) buttons.push({ key: 'regen', label: '重新生成并导出', primary: true });
     const c = await uiChoice('地图已修改', `生成 TMX 之后，地形 / 墙体 / 资源又被编辑过，当前 TMX 与画布不一致。${alive ? '建议重新生成 TMX 后再导出。' : '（引擎状态已失效，只能导出旧版）'}`, buttons);
     if (!c || c === 'cancel') return null;
     if (c === 'regen') {
+      if (!(await ensureEngineSteps())) return null;
       await finalizeOnEngine('正在重新生成 TMX…');
       if (S.tmxDirty) return null;
     }
@@ -5997,6 +6117,7 @@ async function generateBestOf() {
   normalizeParamInputs();
   const p = params(), area = p.width * p.height;
   if (area > BEST_MAX_AREA) { toast(`择优生成适用于 400×400 以内的地图（当前 ${p.width}×${p.height}），大地图请直接「生成地图」`, 'warn', 4800); return; }
+  if (!await confirmDropEdits() || !guard()) return; // 3.40.0：候选会占用引擎，当前地图即使「保留」也不能再完成
   /* 3.30.0 修复：旧版按面积把张数悄悄砍到 4（`area > 256×256 ? 4 : 8`），
    * 用户在弹窗里选 6 张 / 8 张却只生成 4 张，进度也只跑到 4/4，看起来像「设置没生效」。
    * 现在严格按用户选择生成 2～8 张；失败张数单独统计并如实告知，不再静默少给。 */
@@ -6750,6 +6871,7 @@ async function importImage(file) {
     // 3.18.0：捕获点声明在 try 之外，保证导入早期失败（如 createImageBitmap 解码失败）时 catch 仍能安全还原
     let kept = null, prevW = '', prevH = '';
     try {
+      if (!await confirmDropEdits()) return;
       busy(true, '正在分析地形图片…', file.name, null, { cancellable: false });
       const bmp = await createImageBitmap(file);
       const k = Math.min(1, MAX_MAP_DIMENSION / Math.max(bmp.width, bmp.height));
@@ -6840,9 +6962,195 @@ function projectPayloadRaw() {
     autoSaveEnabled: S.autoSave, mode: S.mode,
     nearResKeys: [...S.nearResKeys], // 3.14.0：恢复后仍能逐点删除近家资源点
     shape: { id: shapeState.id, land: shapeState.land, rough: shapeState.rough, seed: shapeState.lastSeed },
-    recipe: mapRecipeCode() // 3.19.0：当前地图生成时的配方码（恢复后「复制配方码」仍对应这张地图）
+    recipe: mapRecipeCode(), // 3.19.0：当前地图生成时的配方码（恢复后「复制配方码」仍对应这张地图）
+    progress: progressPayload() // 3.40.0：分步编辑进度；旧版本会忽略这个字段，仍按 tmx 载入
   };
 }
+/** 项目 / 草稿 / 备份里有没有可以显示的地图 */
+const hasMap = p => !!(p?.tmx?.length || p?.progress);
+
+/* ------------------------------------------------------------------ 3.40.0：分步编辑进度
+ * 旧版的草稿、备份、历史和项目文件只存 TMX：分步编辑到一半的地图关掉就没了，完成后的地图恢复回来也只能改出生点和资源点。
+ * 引擎没有「导出 / 导入内部状态」的接口，但每一步都可以重放且结果逐格一致，所以存的是步骤本身：
+ *   底稿（海岸线 + 图片 / 形态导入的高地，用 set_coastline_from_image 写回）→ 高度参数与种子 → 每次「完成地图」（引擎会接着上次的结果再平滑，
+ *   次数和当时的墙体都影响地形，必须依次重放）→ 当前的笔触 / 多边形 → 资源点。
+ * 引擎每次调用都会回传整张地图，大图重放要几十秒，所以已完成的地图恢复时直接打开 TMX（与旧版一样快），步骤留在 S.stepSaved，等要改地形时
+ * 再点「恢复分步编辑」重放；没完成的地图没有自己的 TMX，打开时就重放。
+ * 重放后用地形校验值与保存时比对；已完成的地图对不上就继续按 TMX 使用，不会让画布与导出文件不一致。
+ * 限制：经典地形「快速生成」由引擎一步完成，不回传高度种子，这类地图仍按 TMX 载入。 */
+const PROGRESS_V = 1;
+/** 引擎 set_coastline_from_image 的取值：0 水；±(高地层数 + 1) 陆地，负数 = 坡道 */
+function encodeBase(s) {
+  const coast = getMatrix('coastline_height_map', s), hill = s?.meta?.hill_drawing_mode === 'polygon' ? getMatrix('wall_matrix', s) : null;
+  if (!coast?.data) return null;
+  const out = new Int8Array(coast.data.length);
+  for (let i = 0; i < out.length; i++) if (coast.data[i] > 0) { const d = hill ? hill.data[i] : 0; out[i] = d < 0 ? d - 1 : d + 1; }
+  return out;
+}
+const canReplay = () => {
+  if (S.stepSaved) return !!S.snapshot;
+  const step = S.snapshot?.meta?.completed_step ?? -1;
+  return S.source === 'engine' && !!S.snapshot && !!S.stepBase && (step < 2 || !!S.stepHeight) && (step < 5 || S.bakes.length > 0);
+};
+function wallsNow() {
+  const from = S.brushOps.map(o => !!o.clear).lastIndexOf(true) + 1;
+  return { mode: S.snapshot?.meta?.hill_drawing_mode || 'brush', ops: S.brushOps.slice(from).map(o => ({ ...o })), polys: S.polyMirror == null ? null : clonePolys(), polyMirror: S.polyMirror };
+}
+const sigCache = new WeakMap();
+function matrixSig(m) {
+  if (!m?.data) return 0;
+  let v = sigCache.get(m); if (v !== undefined) return v;
+  v = 2166136261; for (let i = 0; i < m.data.length; i++) { const x = m.data[i]; if (x) v = Math.imul(v ^ (i * 31 + x), 16777619); }
+  v >>>= 0; sigCache.set(m, v); return v;
+}
+const terrainSigs = s => [matrixSig(terrainMatrix(s)), matrixSig(getMatrix('wall_matrix', s))];
+function progressPayload() {
+  if (!canReplay()) return null;
+  const s = S.snapshot, m = s.meta, [h, w] = dims(), W = wallsNow();
+  const points = { res: engineResourcePoints(), near: (s.resource_positions || []).filter(p => S.nearResKeys.has(keyOf(p))).map(p => [p[0], p[1]]), spawns: currentSpawns(), teams: [...S.teamOverrides] };
+  if (S.stepSaved) return { ...S.stepSaved, ...points, uiStep: S.step }; // 地形没有变过，只更新出生点和资源点
+  return {
+    v: PROGRESS_V, w, h, base: S.stepBase, mirroring: m.mirroring, tileset: m.pattern, hl: m.num_height_levels, ol: m.num_ocean_levels, step: m.completed_step, uiStep: S.step,
+    mode: W.mode, ops: S.brushOps.map(o => ({ ...o })), polys: W.polys, polyMirror: W.polyMirror, height: S.stepHeight, bakes: S.bakes, imported: !!S.importedDepth, shape: S.mapShape,
+    ...points, dirty: !!S.tmxDirty, sigs: terrainSigs(s)
+  };
+}
+/** 校验并规范化（项目文件可能来自别人）；任何一项不合格都返回 null，调用方按 TMX 载入 */
+async function readProgress(x) {
+  if (!x || x.v !== PROGRESS_V) return null;
+  try {
+    const int = (v, a, b) => { const n = Number(v); if (!Number.isInteger(n) || n < a || n > b) throw new Error('数值超出范围'); return n; };
+    const mir = v => { if (!SYMMETRY_MODES.has(v)) throw new Error('未知的对称方式'); return v; }, mode = v => v === 'polygon' ? 'polygon' : 'brush';
+    const w = int(x.w, 1, MAX_MAP_DIMENSION), h = int(x.h, 1, MAX_MAP_DIMENSION), pt = p => [int(p[0], 0, h - 1), int(p[1], 0, w - 1)];
+    const list = (a, max) => { if (!Array.isArray(a) || a.length > max) throw new Error('列表无效'); return a; };
+    let base = x.base;
+    if (typeof base === 'string') base = new Int8Array((await gunzip(base64ToBytes(base))).buffer);
+    if (!(base instanceof Int8Array) || base.length !== w * h || base.some(v => v < -10 || v > 10)) throw new Error('底稿无效');
+    const ops = a => list(a, 20000).map(o => o.clear ? { clear: true } : { m: mir(o.m), stroke: { points: list(o.stroke.points, 200000).map(pt), value: int(o.stroke.value, 0, 2), brush_size: int(o.stroke.brush_size, 1, 64) } });
+    const polys = a => a == null ? null : list(a, 2000).map(p => { const v = list(p.vertices, 5000).map(pt); if (v.length < 3) throw new Error('多边形无效'); return { id: int(p.id, 0, 1e9), vertices: v, edgeGaps: v.map((_, i) => !!p.edgeGaps?.[i]), closed: true }; });
+    const walls = q => ({ mode: mode(q.mode), ops: ops(q.ops), polys: polys(q.polys), polyMirror: q.polys == null ? null : mir(q.polyMirror) });
+    const H = x.height, step = int(x.step, 0, 5);
+    if (step >= 2 && !H) throw new Error('缺少高度参数');
+    const bakes = list(x.bakes || [], 60).map(walls); if (step >= 5 && !bakes.length) throw new Error('缺少完成记录');
+    return {
+      v: PROGRESS_V, ...walls(x), w, h, base, bakes, mirroring: mir(x.mirroring), tileset: int(x.tileset, 1, 5), hl: int(x.hl, 1, 32), ol: int(x.ol, 0, 32), step, uiStep: int(x.uiStep ?? step, 0, 5),
+      height: H ? { seed: int(H.seed, -2147483648, 2147483647), hl: int(H.hl, 1, 32), ol: int(H.ol, 0, 32), mag: int(H.mag, 0, 100), walls: H.walls ? walls(H.walls) : null } : null,
+      imported: !!x.imported, shape: x.shape && shapeMeta(x.shape.id) ? { id: x.shape.id, label: shapeMeta(x.shape.id).label, seed: Number(x.shape.seed) || 0, land: Number(x.shape.land) || 50, rough: String(x.shape.rough) } : null,
+      res: list(x.res, 5000).map(pt), near: list(x.near, 5000).map(pt), spawns: list(x.spawns, MAX_SPAWN_POINTS).map(pt), teams: x.teams, dirty: !!x.dirty, sigs: list(x.sigs, 2).map(Number)
+    };
+  } catch (e) { console.warn('分步编辑进度无法读取', e); return null; }
+}
+/** 在引擎里重放一份进度，返回 { snap, tmx, same, lost }；不改动界面状态，失败 / 取消时抛出 */
+async function replaySteps(g, needTmx = false) {
+  const epoch = S.engineEpoch, jobs = mirrorBatches(g.res, g.mirroring, g.h, g.w), done = g.step >= 5;
+  const total = 6 + g.ops.length + g.bakes.length * 2 + jobs.length;
+  let n = 0, mir = g.mirroring, last = null, drawn = false, wallKey = '';
+  const call = async (a, p = {}, tr) => {
+    busy(true, '正在恢复分步编辑进度…', '', Math.min(99, Math.round(n++ / total * 100)));
+    let err = null; try { last = await Engine.call(a, p, tr); } catch (e) { err = e; }
+    // 两次调用之间点了「取消」：引擎已换成空白实例，返回值或报错都不算数（真正的崩溃 fatal 除外）
+    if (S.engineEpoch !== epoch && !err?.fatal) throw new EngineError('操作已取消', { cancelled: true });
+    if (err) throw err;
+    return last;
+  };
+  // 引擎没有单独设置对称方式的接口；坐标为负的手动放置只更新对称方式，不放任何东西
+  const mirror = async m => { if (m && m !== mir) { await call('place_resource_manual', { row: -1, col: -1, mirrored: false, mirroring: m }); mir = m; } };
+  const walls = async q => {
+    const ops = q.ops.slice(q.ops.map(x => !!x.clear).lastIndexOf(true) + 1), key = JSON.stringify([q.mode, ops, q.polys, q.polyMirror]);
+    if (key === wallKey) return;
+    wallKey = key;
+    if (drawn) await call('clear_brush_walls');
+    for (const o of ops) { await mirror(o.m); await call('draw_brush_walls', o.stroke); }
+    drawn = ops.length > 0;
+    if (q.polys) { await mirror(q.polyMirror); await call('update_polygons', { polygons: q.polys }); }
+    await mirror(g.mirroring); await setMode(q.mode);
+  };
+  const setMode = async m => { if ((last?.snapshot?.meta?.hill_drawing_mode || 'brush') !== m) await call('set_hill_drawing_mode', { mode: m }); };
+  await call('reset_state');
+  const data = Int32Array.from(g.base);
+  await call('set_coastline_from_image', { data, width: g.w, height: g.h, mirroring: g.mirroring, tileset: g.tileset, heightLevels: g.hl, oceanLevels: g.ol }, [data.buffer]);
+  if (g.height && g.step >= 2) {
+    const H = g.height;
+    if (H.walls) await walls(H.walls); // 墙体吸附：高度按当时的墙体计算
+    await call('run_height_ocean', { heightLevels: H.hl, oceanLevels: H.ol, wallMagnetism: H.mag, seed: H.seed });
+  }
+  let tmx = null;
+  if (done) { const xml = await blueprint(g.tileset); for (const q of g.bakes) { await walls(q); tmx = (await call('run_finalize', { blueprintXml: xml })).tmx_bytes; } }
+  await walls(g);
+  let placed = 0;
+  if (g.step === 4) await call('place_resource_random', { numResources: 0, mirroring: g.mirroring }); // 只推进步骤标记，不放资源点
+  for (const j of jobs) placed += (await call('place_resource_manual', j)).placed?.length || 0;
+  await setMode(g.mode);
+  const snap = last.snapshot;
+  const [h, w] = terrainSigs(snap);
+  let same = w === g.sigs[1] && h === g.sigs[0];
+  if (done && !g.dirty) { // 成品以 TMX 的地形为准（与正常完成地图一致）
+    const fin = await finalTerrainFromTmx(tmx); if (fin) applyFinalTerrain(snap, fin);
+    same ||= w === g.sigs[1] && terrainSigs(snap)[0] === g.sigs[0];
+  }
+  if (done && needTmx) tmx = (await call('run_finalize', { blueprintXml: await blueprint(g.tileset) })).tmx_bytes; // 超大地图保存时没带 TMX：连资源点一起重新生成
+  return { snap, tmx, same, lost: g.res.length - placed };
+}
+/** 把重放好的引擎状态接到界面上（恢复未完成的地图 / 成品地图开始改地形时共用）；出生点、队伍由调用方处理 */
+function linkSteps(g, s) {
+  S.source = 'engine'; S.snapshotEpoch = S.engineEpoch; S.stepSaved = null;
+  S.stepBase = g.base; S.stepHeight = g.height; S.polyMirror = g.polyMirror; S.bakes = g.bakes; S.importedDepth = g.imported; S.mapShape = g.shape;
+  S.brushOps = g.ops; S.brushRedo = []; S.history = [...g.ops.map(() => 'brush'), ...S.history].slice(-200); // 笔触可以继续逐笔撤销；其余撤销记录不随项目保存
+  S.polygons = g.polys || []; S.polygonSeq = S.polygons.reduce((m, x) => Math.max(m, x.id), 0) + 1; S.selectedPolygonId = null; S.selectedEdgeIndex = null;
+  // 近家资源由界面侧管理；引擎没接受的点（完成后才放到平滑后的陆地上）也按同样方式保留，不会丢
+  const have = new Set((s.resource_positions || []).map(keyOf)), extra = [...g.res, ...g.near].filter(q => !have.has(keyOf(q)));
+  s.resource_positions = [...(s.resource_positions || []), ...extra];
+  if (extra.length) markItemsOccupied(s, extra, g.h, g.w);
+  S.nearResKeys = new Set(extra.map(keyOf)); S.randomResourceKeys = new Set();
+  showHillMode(g.mode);
+}
+/** 重放一份进度并显示整张地图；返回 false = 无法还原，调用方按 TMX 载入 */
+async function restoreProgress(g, tmx) {
+  let out;
+  const done = g.step >= 5;
+  try { out = await replaySteps(g, !tmx?.length); }
+  catch (e) { if (S.source === 'engine') S.snapshotEpoch = -1; if (e.cancelled) throw e; console.warn('分步编辑进度重放失败', e); return false; }
+  if (!out.same && done) { if (S.source === 'engine') S.snapshotEpoch = -1; console.warn('重放结果与保存的成品不一致，按 TMX 载入'); return false; }
+  const s = out.snap;
+  stopAnimation(); stageCompare(); resetEditorState();
+  S.lastTmx = tmx?.length ? tmx : out.tmx; S.tmxDirty = done ? g.dirty && !!tmx?.length : !!S.lastTmx; S.unitsDirty = done; S.slotVerified = null; S.importedName = null;
+  linkSteps(g, s);
+  S.teamOverrides = readTeams(g.teams);
+  s.cc_positions = g.spawns.map(q => [...q]); S.spawnAuthority = g.spawns.map(q => [...q]); markSpawnPop(g.spawns, true);
+  if (done && !S.tmxDirty) S.bakedWalls = wallStateSig(s);
+  $('width').value = g.w; $('height').value = g.h;
+  setExportEnabled(!!S.lastTmx);
+  setSnapshot(s, { fit: true, fade: true });
+  if (done) attachCliffMask(s, S.lastTmx);
+  setMode('wizard'); setStep(g.uiStep, false);
+  commitCompare(); updatePolygonInfo(); updateUndoButtons(); updateDirtyNote();
+  if (!out.same) toast('恢复后的地形与保存时略有差异，请检查一遍再继续', 'warn', 5200);
+  return true;
+}
+/** 让引擎回到画布上这张地图（成品恢复后第一次改地形、引擎重启或被其他生成占用之后）；调用方已加锁。画布与撤销记录都保留 */
+async function ensureEngineSteps() {
+  if (S.snapshotEpoch === S.engineEpoch) return S.source === 'engine';
+  try {
+    const g = await readProgress(progressPayload()); if (!g) throw new Error('缺少步骤记录');
+    const out = await replaySteps(g);
+    if (!out.same) { S.stepSaved = null; if (S.source === 'engine') S.stepBase = null; throw new Error('重放结果与当前地图不一致'); } // 不再反复提示
+    if (S.source === 'engine') { // 画布上本来就是引擎的快照，只需要重新接上
+      const have = new Set((out.snap.resource_positions || []).map(keyOf));
+      for (const q of g.res) if (!have.has(keyOf(q))) S.nearResKeys.add(keyOf(q));
+      S.snapshotEpoch = S.engineEpoch; S.randomResourceKeys = new Set();
+    } else {
+      const s = out.snap, cur = S.snapshot;
+      linkSteps(g, s);
+      s.cc_positions = (cur.cc_positions || []).map(q => [...q]);
+      S.bakedWalls = wallStateSig(s);
+      setSnapshot(s); attachCliffMask(s, S.lastTmx);
+      updatePolygonInfo(); updateUndoButtons(); updateDirtyNote(); queueAutoSave();
+    }
+    return true;
+  } catch (e) { toast(e.cancelled ? '操作已取消' : '恢复分步编辑失败：' + e.message, e.cancelled ? 'info' : 'error', 4200); return false; }
+  finally { busy(false); }
+}
+async function reviveSteps() { await locked(async () => { if (await ensureEngineSteps()) toast('分步编辑已恢复，可以继续改地形', 'success'); }); }
 /** 3.19.0：当前地图「生成时」的配方码；分步编辑 / 导入的地图没有完整生成参数，返回 null */
 function mapRecipeCode() { try { return S.snapshot && S.mapRecipe ? encodeRecipe(S.mapRecipe) : null; } catch { return null; } }
 let lastAutoSaveFailureToastAt = 0;
@@ -6859,14 +7167,14 @@ async function rescueDraft() {
   draftClaimed = true;
   try {
     const d = await ProjectStore.get('current');
-    if (!d?.tmx?.length || !(Number(d.savedAt) < SESSION_START)) return;
+    if (!hasMap(d) || !(Number(d.savedAt) < SESSION_START)) return;
     const sig = p => JSON.stringify([p.spawnPositions || [], p.teamOverrides || []]);
     for (const e of (await HistoryStore.list()).slice(0, 12)) {
-      if (e.bytes !== d.tmx.length) continue;
+      if (e.bytes !== (d.tmx?.length || 0)) continue;
       const h = await HistoryStore.get(e.id);
       if (h?.tmx && sameBytes(h.tmx, d.tmx) && sig(h) === sig(d)) return;
     }
-    const pr = d.params || {}, n = d.spawnPositions?.length || 0;
+    const pr = d.params || {}, n = (d.spawnPositions || d.progress?.spawns)?.length || 0;
     await HistoryStore.add({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), at: Number(d.savedAt) || Date.now(), name: sanitizeName(d.mapName) || `[p${n}]铁锈地图`,
       w: Number(pr.width) || 0, h: Number(pr.height) || 0, players: n, thumb: safeThumb(d.thumb), label: '未恢复的草稿', payload: d });
     $('projectInfo').textContent = '上次没有恢复的草稿已存入「版本历史」。';
@@ -6877,11 +7185,12 @@ const safeThumb = t => typeof t === 'string' && /^data:image\/png;base64,[A-Za-z
 function mapThumb(px) { try { return S.snapshot ? drawExportPng(px, 'dots')?.toDataURL('image/png') || '' : ''; } catch { return ''; } }
 async function saveProject(silent = false) {
   try {
-    if (S.unitsDirty && S.lastTmx) await syncTmxUnits();
+    const held = S.locked && heldDraft && heldDraft.tmx === S.lastTmx ? heldDraft.payload : null; // 3.40.0：正在换图，见 captureEditorState
+    if (!held && S.unitsDirty && S.lastTmx) await syncTmxUnits();
     if (!draftClaimed) await rescueDraft();
-    await ProjectStore.put('current', { ...projectPayload(), thumb: mapThumb(160) });
+    await ProjectStore.put('current', held || { ...projectPayload(), thumb: mapThumb(160) });
     const t = new Date().toLocaleTimeString();
-    setSaveStatus('saved', `${silent ? '草稿已自动保存' : '草稿已保存'} · ${t}${S.lastTmx ? ` · 地图 ${(S.lastTmx.length / 1024).toFixed(0)} KB` : ''}`);
+    setSaveStatus('saved', `${silent ? '草稿已自动保存' : '草稿已保存'} · ${t}${S.lastTmx ? ` · 地图 ${(S.lastTmx.length / 1024).toFixed(0)} KB` : ''}${mapUnfinished() && canReplay() ? ' · 含分步编辑进度' : ''}`);
     lastAutoSaveFailureToastAt = 0;
     if (!silent) toast('项目已保存到本机', 'success');
     return true;
@@ -6923,9 +7232,24 @@ const readTeams = list => new Map((Array.isArray(list) ? list : []).filter(x => 
 async function restoreProject(p, label = '项目') {
   let tmx = p.tmx;
   if (typeof tmx === 'string') tmx = base64ToBytes(tmx);
+  if (tmx && !(tmx instanceof Uint8Array)) tmx = new Uint8Array(tmx);
+  const undoParams = projectPayloadRaw(), steps = p.progress ? await readProgress(p.progress) : null, later = !!steps && steps.step >= 5 && !steps.dirty && tmx?.length > 0;
+  if (p.progress && !later) { // 3.40.0：未完成的地图按步骤恢复；做不到再按 TMX 载入。已完成的在下面直接打开 TMX，步骤留到要改地形时再用
+    applyProjectParams(p);
+    let ok = false;
+    try { ok = !!steps && await restoreProgress(steps, tmx); }
+    catch (e) { applyProjectParams(undoParams); throw e; }
+    if (ok) {
+      if (typeof p.recipe === 'string') { const d = decodeRecipe(p.recipe); if (d.data) S.mapRecipe = d.data; }
+      toast(`已恢复${label}（含分步编辑进度）`, 'success');
+      return;
+    }
+    applyProjectParams(undoParams);
+    if (!tmx?.length) throw new Error('分步编辑进度已损坏，无法还原');
+    toast('分步编辑进度无法还原，已载入其中的成品地图', 'warn', 4800);
+  }
   // 3.2.0 修复：恢复「仅参数」的项目时，旧实现保留了画布上的上一张地图，并把新项目的队伍数据套在旧出生点上
   if (!tmx?.length) await resetAll({ keepParams: true });
-  const undoParams = projectPayloadRaw();
   applyProjectParams(p);
   if (tmx?.length) {
     try { await loadTmxBytes(tmx instanceof Uint8Array ? tmx : new Uint8Array(tmx), p.mapName, { fromProject: true }); }
@@ -6940,6 +7264,7 @@ async function restoreProject(p, label = '项目') {
       const valid = p.spawnPositions.filter(q => Array.isArray(q) && validCell({ row: q[0], col: q[1] }));
       setSpawns(valid, { markDirty: true });
     }
+    if (later) { S.stepSaved = steps; S.mapShape = steps.shape; } // 3.40.0
   } else {
     S.teamOverrides = readTeams(p.teamOverrides);
   }
@@ -6949,7 +7274,7 @@ async function restoreProject(p, label = '项目') {
   updateSpawnUI();
   if (p.mode === 'quick' || p.mode === 'wizard') setMode(p.mode);
   scheduleRender();
-  toast(`已恢复${label}${tmx?.length ? '（含地图）' : '（仅参数）'}`, 'success');
+  toast(`已恢复${label}${later ? '（含分步编辑进度）' : tmx?.length ? '（含地图）' : '（仅参数）'}`, 'success');
 }
 async function loadProject() {
   await locked(async () => {
@@ -6957,6 +7282,7 @@ async function loadProject() {
       let p = await ProjectStore.get('current').catch(() => null);
       if (!p) { const raw = localStorage.getItem(LEGACY_PROJECT_KEY); if (raw) p = JSON.parse(raw); }
       if (!p) { toast('没有找到本机项目草稿'); return; }
+      if (!await confirmDropEdits()) return;
       busy(true, '正在恢复项目…', '', null, { cancellable: false });
       const stash = await stashCurrent(p.tmx instanceof Uint8Array ? p.tmx : null);
       await restoreProject(p, '项目草稿');
@@ -6974,6 +7300,7 @@ async function exportProject(opts = {}) {
       if (S.unitsDirty) await syncTmxUnits();
       const p = projectPayload();
       p.tmx = S.lastTmx ? bytesToBase64(S.lastTmx) : null;
+      if (p.progress) { const b = p.progress.base; p.progress = { ...p.progress, base: bytesToBase64(await gzip(new Uint8Array(b.buffer, b.byteOffset, b.byteLength))) }; } // 3.40.0
       beginShareBatch();
       const r = await saveFile(new TextEncoder().encode(JSON.stringify(p)), `${opts.base || exportBaseName()}_project.json`, 'application/json', opts.target || ExportLoc.target());
       if (r.desktop) window.DesktopBridge.savedToast(r, `项目文件已导出：${r.name}`);
@@ -6985,6 +7312,7 @@ async function exportProject(opts = {}) {
 async function importProjectFile(file) {
   await locked(async () => {
     try {
+      if (!await confirmDropEdits()) return;
       busy(true, '正在导入项目…', file.name, null, { cancellable: false });
       const p = JSON.parse(await file.text());
       if (!p || typeof p !== 'object' || !p.params) throw new Error('不是有效的项目文件');
@@ -7020,12 +7348,12 @@ const HistoryStore = {
   _q: Promise.resolve(),
   _enqueue(fn) { const job = this._q.then(fn, fn); this._q = job.catch(() => {}); return job; },
   async _readIndex() {
-    let idx = null;
-    try { idx = await ProjectStore.get(HISTORY_INDEX); } catch { idx = null; }
+    /* 3.40.0 修复（会丢数据）：读取失败不能当成「没有历史」。旧版在这里吞掉异常返回空数组，紧接着的新增会用「只有 1 条」的索引
+     * 覆盖原索引，其余版本从列表里消失、载荷却永远占着空间。现在让异常抛出：本次写入失败，索引保持原样（list() 仍返回空列表）。 */
+    const idx = await ProjectStore.get(HISTORY_INDEX);
     if (Array.isArray(idx)) return idx;
     // 迁移旧格式
-    let legacy = null;
-    try { legacy = await ProjectStore.get(HISTORY_KEY); } catch { legacy = null; }
+    const legacy = await ProjectStore.get(HISTORY_KEY);
     if (!Array.isArray(legacy) || !legacy.length) return [];
     const metas = [];
     for (const e of legacy) {
@@ -7045,14 +7373,19 @@ const HistoryStore = {
     return this._enqueue(async () => {
       const { payload, ...meta } = entry;
       meta.pinned = !!meta.pinned; meta.bytes = payload?.tmx?.length || 0;
-      let idx = await this._readIndex();
+      const idx = await this._readIndex(), n0 = idx.length;
       const evict = async () => { // 淘汰最旧的未收藏快照；返回是否淘汰了一个
         for (let i = idx.length - 1; i >= 0; i--) if (!idx[i].pinned) { const [gone] = idx.splice(i, 1); try { await ProjectStore.del(HISTORY_PAYLOAD(gone.id)); } catch { /* ignore */ } return true; }
         return false;
       };
       for (let attempt = 0; ; attempt++) {
         try { await ProjectStore.put(HISTORY_PAYLOAD(meta.id), payload); break; }
-        catch (e) { if (attempt >= 6 || !(await evict())) throw e; }
+        catch (e) {
+          if (attempt < 6 && await evict()) continue;
+          // 3.40.0 修复：腾空间后仍写不下时，被淘汰的载荷已经删了，索引必须同步写回；旧版直接抛出，列表里留下点「恢复」就报错的空条目
+          if (idx.length !== n0) { try { await this._writeIndex(idx); } catch { /* 保留原始错误 */ } }
+          throw e;
+        }
       }
       idx.unshift(meta);
       while (idx.filter(x => !x.pinned).length > HISTORY_MAX) await evict();
@@ -7162,6 +7495,7 @@ async function restoreHistoryEntry(id) {
     try {
       const payload = await HistoryStore.get(id);
       if (!payload) { toast('历史快照不存在或已损坏', 'warn'); return; }
+      if (!await confirmDropEdits()) return;
       busy(true, '正在恢复历史版本…', '', null, { cancellable: false });
       const cur = await stashCurrent();
       await restoreProject(payload, '历史版本');
@@ -7740,6 +8074,7 @@ function showHelp() {
         <div><kbd>J</kbd></div><div>实景贴图：用 TMX 自带的贴图显示游戏里的样子（命令面板可导出整张实景大图）</div>
       <div><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></div><div>选中出生点时逐格微调（<kbd>Shift</kbd> = 5 格），未选中时平移画布；拖动出生点时按住 <kbd>Shift</kbd> 可临时切换镜像联动</div>
       <div><kbd>Enter</kbd> / <kbd>Backspace</kbd></div><div>绘制多边形时：闭合 / 退回一个顶点</div>
+      <div>拖动顶点</div><div>多边形工具下移动已画好或正在画的顶点，可撤销</div>
       <div><kbd>K</kbd></div><div>落点热力：暖色 = 宽敞、冷色 = 拥挤，准星为最佳落点，可一键放置</div>
       <div><kbd>X</kbd></div><div>新旧对比：拖动分界线对照上一张与当前地图，查看健康度 / 公平度等指标的变化，不满意可一键换回</div>
       <div><kbd>G</kbd></div><div>形态种子画廊：同一套参数一次预览 6 个种子的轮廓，挑中后固定种子或直接生成</div>
@@ -8022,6 +8357,7 @@ function bindCmdk() {
   $('cmdk').addEventListener('click', e => { if (e.target === $('cmdk')) closeCmdk(); });
   $('cmdkInput').addEventListener('input', () => { cmdk.active = 0; renderCmdk(); });
   $('cmdkInput').addEventListener('keydown', e => {
+    if (imeKey(e)) return; // 3.40.0
     if (e.key === 'ArrowDown') { e.preventDefault(); moveCmdk(1); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); moveCmdk(-1); }
     else if (e.key === 'Enter') { e.preventDefault(); runCmdk(); }
@@ -8207,7 +8543,13 @@ function encodeRecipe(d = recipeData()) {
 function decodeRecipe(text) {
   const m = RECIPE_RE.exec(String(text || ''));
   if (!m) return { error: /TMX\d+-/.test(String(text || '')) ? '配方码不完整：请确认整段复制（TMX1- 后面应有 39 个字符）' : '没有找到配方码（格式：TMX1-…）' };
-  let b; try { b = base64ToBytes(m[1]); } catch { return { error: '配方码已损坏' }; }
+  // 3.40.0 修复：聊天文字紧跟在配方码后面（如「…AbC-by-Tom」）时会被一起匹配进来。按版本算出应有长度，只取这一段，正确与否仍由校验码判断
+  let b, code = m[1];
+  try {
+    const head = base64ToBytes(code.slice(0, 16)), wide = head[0] === RECIPE_VERSION; // 前 12 字节：版本在 0，网格尺寸在 11
+    code = code.slice(0, Math.ceil((wide ? RECIPE_LEN - 3 + Math.ceil(head[11] * head[11] / 8) : RECIPE_LEN) * 4 / 3));
+    b = base64ToBytes(code);
+  } catch { return { error: '配方码已损坏' }; }
   if (b.length < RECIPE_LEN) return { error: '配方码已损坏' };
   const ver = b[0];
   if (ver > RECIPE_VERSION) return { error: '这是更新版本生成的配方码，请升级 App 后再使用' };
@@ -8246,7 +8588,7 @@ function decodeRecipe(text) {
   d.legacyShape = d.shape !== 'classic' && (b[0] < 2 || (b[0] < 3 && RECIPE_SHAPES_V3.includes(d.shape)));
   // 3.26.0：只有旧码才带 legacyFrom（旧版对所有码都写 '3.25.0'，当前码的解码结果因此多出一个误导性的版本字段）
   if (d.legacyShape) d.legacyFrom = b[0] < 2 ? '3.24.0' : '3.25.0';
-  return { data: d, code: 'TMX1-' + m[1] };
+  return { data: d, code: 'TMX1-' + code };
 }
 function recipeSummary(d) {
   const shape = d.shape === 'classic' ? '经典地形' : `「${shapeMeta(d.shape)?.label || d.shape}」形态 · 种子 ${d.seed}`;
@@ -8401,7 +8743,7 @@ function runHealthBadge() {
 const loupe = { on: false, x: 0, y: 0 };
 const LOUPE_SIZE = 124, LOUPE_ZOOM = 2;
 function updateLoupe(g, e) {
-  if (!g || !g.touch || g.cancelled || !g.moved || !['spawn', 'measure', 'paint'].includes(g.type) || pointers.size !== 1) { hideLoupe(); return; }
+  if (!g || !g.touch || g.cancelled || !g.moved || !['spawn', 'measure', 'paint', 'vertex'].includes(g.type) || pointers.size !== 1) { hideLoupe(); return; }
   const r = $('map').getBoundingClientRect();
   loupe.x = e.clientX - r.left; loupe.y = e.clientY - r.top;
   if (!loupe.on) {
@@ -8536,7 +8878,9 @@ function symTransforms(mode, rows, cols) {
 }
 function analyzeSymmetry(s = S.snapshot) {
   const mode = symmetryModeOf(s);
-  if (!s || !mode) return { mode: null };
+  /* 3.40.0 修复：换成不对称的地图时要清掉旧结果。旧版留着上一张图的缓存，图层会把旧地图的对称轴和红色差异块画到新地图上，
+   * 而且缓存签名永远对不上，每 120ms 重算并重绘一次，直到关闭图层。 */
+  if (!s || !mode) { if (s === S.snapshot) symCache = null; return { mode: null }; }
   const sig = analysisSig(s) + '|' + mode;
   if (symCache && symCache.sig === sig) return symCache.result;
   const h = terrainMatrix(s); if (!h?.data) return { mode: null };
@@ -9175,9 +9519,7 @@ function bindControls() {
   $('eraseBrush').onclick = () => setBrush(S.brushValue, true);
   const setHill = async m => {
     if (m === 'brush' && S.importedDepth && !(await confirmReplaceImportedDepth('切换到画笔模式'))) return;
-    S.hillMode = m;
-    $('brushMode').classList.toggle('active', m === 'brush'); $('polygonMode').classList.toggle('active', m === 'polygon');
-    $('brushControls').hidden = m !== 'brush'; $('polygonControls').hidden = m !== 'polygon';
+    showHillMode(m);
     if (S.mode === 'wizard') setTool(m, false);
     updatePolygonInfo();
     if (S.source === 'engine' && S.snapshotEpoch === S.engineEpoch) {
@@ -9344,8 +9686,12 @@ function bindControls() {
 }
 
 /* ------------------------------------------------------------------ 键盘快捷键 */
+/* 3.40.0 修复：输入法组字时的回车 / 方向键属于输入法（确认候选词）。旧版不区分，macOS / Linux 上在命令面板里用拼音打字、按回车上屏
+ * 会直接执行当前高亮的命令，在改名弹窗里会直接提交。229 = 部分 WebView 在组字期间上报的键码。 */
+const imeKey = e => e.isComposing || e.keyCode === 229;
 function bindKeyboard() {
   document.addEventListener('keydown', e => {
+    if (imeKey(e)) return;
     const typing = e.target.closest?.('input,select,textarea');
     const mod = e.ctrlKey || e.metaKey;
     // 3.15.0：命令面板 —— Ctrl+K 开关；打开时其余快捷键一律不响应（方向键 / 回车由面板输入框自己处理）
@@ -9367,7 +9713,7 @@ function bindKeyboard() {
       closeDrawer(); return;
     }
     /* 3.27.0 修复：形态总览的网格自己处理 Enter（= 选用），这里跳过；否则本监听（捕获阶段，先于网格执行）会先点主按钮「选用并生成」 */
-    if (modalOpen()) { if (e.key === 'Enter' && !e.target.closest?.('.modal-actions button,#ovGrid')) { e.preventDefault(); $('modal').querySelector('.primary-soft,.danger')?.click(); } return; }
+    if (modalOpen()) { if (e.key === 'Tab') trapModalTab(e); if (e.key === 'Enter' && !e.target.closest?.('.modal-actions button,#ovGrid')) { e.preventDefault(); $('modal').querySelector('.primary-soft,.danger')?.click(); } return; }
     if (mod && e.key === 'Enter') { e.preventDefault(); if (e.shiftKey) generateBestOf(); else generate(); return; }
     // 3.6.0：保存 / 导出快捷键在输入框内同样有效（旧版焦点在「地图名称」等输入框时 Ctrl+S 没反应）
     if (mod && e.shiftKey && (e.key === 's' || e.key === 'S')) { e.preventDefault(); showSaveAs(); return; } // 3.8.0：另存为
@@ -9442,7 +9788,7 @@ async function migrateLegacyProject() {
 /* 3.38.0：空画布上的「继续上次的地图」卡片。旧版只有一条 9 秒后消失的提示和藏在「项目 / 恢复」里的链接，手机上要先拉开抽屉才能看到 */
 function showDraftCard(p) {
   const b = $('draftCard'); if (!b) return;
-  const thumb = safeThumb(p.thumb), pr = p.params || {}, n = p.spawnPositions?.length || 0;
+  const thumb = safeThumb(p.thumb), pr = p.params || {}, n = (p.spawnPositions || p.progress?.spawns)?.length || 0;
   $('draftThumb').hidden = !thumb; if (thumb) $('draftThumb').src = thumb;
   $('draftName').textContent = sanitizeName(p.mapName) || '未命名地图';
   $('draftMeta').textContent = `${Number(pr.width) || '—'}×${Number(pr.height) || '—'} · ${n} 个出生点 · ${fmtWhen(p.savedAt || Date.now())}`;
@@ -9489,7 +9835,7 @@ async function boot() {
   splashOff();
   migrateLegacyProject().then(async () => {
     const p = await ProjectStore.get('current').catch(() => null);
-    if (p?.tmx && !S.snapshot) {
+    if (hasMap(p) && !S.snapshot) {
       showDraftCard(p);
       $('projectInfo').innerHTML = `发现上次的项目草稿（${new Date(p.savedAt || Date.now()).toLocaleString()}）· <a href="#" id="quickRestore">立即恢复</a>`;
       $('quickRestore')?.addEventListener('click', ev => { ev.preventDefault(); loadProject(); });
@@ -9653,7 +9999,8 @@ async function showShapeOverview() {
       for (const tile of grid.querySelectorAll('.gal-tile')) {
         const sh = TerrainShapes.SHAPE_MAP.get(tile.dataset.shape);
         try {
-          const r = await ShapeWorker.call('preview', { shape: sh.id, width: p0.width, height: p0.height, seed, land: shapeState.land / 100, rough: Number(shapeState.rough), mirror: mirrorOf(sh), maxSide: 110 });
+          const r = await ShapeWorker.call('preview', { shape: sh.id, width: p0.width, height: p0.height, seed, land: shapeState.land / 100, rough: Number(shapeState.rough), mirror: mirrorOf(sh), maxSide: 110,
+            theme: shapeState.auto ? sh.theme : p0.tileset }); // 3.40.0 修复：漏传主题，火山 / 沙漠等在总览里仍是绿地蓝水，与选用后的配色不符
           if (batch !== galleryBatch || !tile.isConnected) return;
           const cv = tile.querySelector('canvas');
           cv.width = r.width; cv.height = r.height; cv.style.aspectRatio = `${p0.width} / ${p0.height}`;
@@ -9812,5 +10159,5 @@ function applyThemeAnimated(choice, fromEl) {
   }, 240);
 }
 
-if (/[?&]debug\b/.test(location.search)) window.__tmx = { resDirect, resPlaceIssue, stepResource, patchResources, matchedViewPreset, gridSteps, cmdkJumps, showRecipeQr, startTide, tideState: () => tide, ping, stashCurrent, rescueDraft, surpriseGenerate, tuneFairness, showCandidates, showDraftCard, hideDraftCard, HistoryStore, ProjectStore, runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, tileScene, renderMap, setTilesLayer, ensureTiles, exportTilesImage, prepareTilePicture, moveSpawn, nudgeSpawn, mirrorMates, wallStateSig, finalizeOnEngine, ProjectStore, newProject, placeResourceAt, removeResourceAt, polygonClickAt, setMode, selectSpawn, buildCandidate, teamOf, candidateTmx, flyToCell, analysisSig, tilesUsable, mirrorBatches, rehomeSpawns, get routeCache() { return routeCache; } };
+if (/[?&]debug\b/.test(location.search)) window.__tmx = { exportProject, canReplay, progressPayload, readProgress, replaySteps, reviveSteps, stashCurrent, movePolygonVertex, polygonVertexNear, matrixSig, resDirect, resPlaceIssue, stepResource, patchResources, matchedViewPreset, gridSteps, cmdkJumps, showRecipeQr, startTide, tideState: () => tide, ping, stashCurrent, rescueDraft, surpriseGenerate, tuneFairness, showCandidates, showDraftCard, hideDraftCard, HistoryStore, ProjectStore, runtimeDiagnostics, S, Engine, currentSpawns, dims, getMatrix, patchTmxUnits, parseTmx, finalTerrainFromTmx, applyFinalTerrain, groundFootprintOk, repairGroundPlacements, spawnCellValid, resourceCellValid, uiChoice, uiConfirm, globalUndo, globalRedo, removeSpawnIndex, spawnFairness, buildCcMap, ccMapFor, verifySpawnMapping, orderBySlot, makePlayerOne, showSlotTable, buildMapPngInfo, drawExportPng, showMapPngPreview, normalizeSlots, analyzeMap, doctorVerdicts, buildGrid, labelGrid, territoryBfs, showMapDoctor, setTerritoryLayer, hasManualWork, backupCurrent, restorePrevious, generate, loadPresets, saveUserPreset, applyUserPreset, deleteUserPreset, renderPresetOptions, syncTmxUnits, exportPair, rushAnalysis, costField, tmxTerrainMasks, setRoutesLayer, generateBestOf, buildPoster, showPoster, saveProject, wallLayerFor, shapeState, selectShape, ShapeWorker, shapeSeed, generateShapePipeline, queueShapePreview, showSaveAs, ExportLoc, patchTmxItems, resourcePoolGids, planNearSpawnResources, pickResourcePoints, groupSpawnOrbits, autoApplyNearSpawnResources, HistoryStore, pushHistorySnapshot, showHistory, randomizeParams, surpriseGenerate, removeNearSpawnResourceAt, mutateTmx, measure, setMeasure, densityInfo, openCmdk, closeCmdk, cmdkScore, CMDS, measureProfile, applyTheme, resolveTheme, readThemeChoice, cycleSlot, THEMES, THEME_CHOICES, openThemeMenu, closeThemeMenu, setFxEnabled, rollMapName, spawnUndoAction, profileHover, encodeRecipe, decodeRecipe, applyRecipe, recipeData, copyRecipe, pasteRecipe, health, runHealthBadge, loupe, setFocusMode, focusOn, saveViewShot, captureEditorState, restoreEditorState, restoreAfterAbort, resetAll, analyzeSymmetry, setSymmetryLayer, tourSpawn, closeSpawnCard, tour, playerRows, isFFA, tuneFairness, optimizeSpawnLayout, analyzeSpots, setSpotLayer, repairSpawnSymmetry, mapUnfinished, finishRemainingSteps, ccExtendableCap, onTeamModeChange, extendCcTileset, rushAnalysisFFA, recipeFrom, mapRecipeCode, flyViewTo, setPresetValue, ENGINE_MAX_CC, MAX_SPAWN_POINTS, projectPayload, restoreProject, loadTmxBytes, themeGridMove, showCompare, mapDigest, cmp, stageCompare, commitCompare, showSeedGallery, applyThemeAnimated, releaseImportedName, showShapeOverview, seedFavs, toggleSeedFav, tileScene, renderMap, setTilesLayer, ensureTiles, exportTilesImage, prepareTilePicture, moveSpawn, nudgeSpawn, mirrorMates, wallStateSig, finalizeOnEngine, ProjectStore, newProject, placeResourceAt, removeResourceAt, polygonClickAt, setMode, selectSpawn, buildCandidate, teamOf, candidateTmx, flyToCell, analysisSig, tilesUsable, mirrorBatches, rehomeSpawns, get routeCache() { return routeCache; } };
 boot();

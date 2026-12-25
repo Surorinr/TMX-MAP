@@ -7,7 +7,8 @@ TMX MapForge Offline · 真实浏览器回归测试（3.14.0 新增，3.15.0 扩
 3.36.0 扩充第 21 节 旧墙残留 / 清空可撤销 / 资源读回 / 编号与队伍保持 / 实景贴图 / 镜像联动等；
 3.37.0 扩充第 22 节 补位间距 / 镜像批量参数 / PC 跟随系统标记；
 3.38.0 扩充第 23 节 资源点编辑与撤销 / 换图前备份 / 草稿保护 / 坐标跳转与标尺 / 二维码等；
-3.39.0 扩充第 24 节 导入地图资源点镜像删除一致性 / 草稿卡片收起 / 二维码错误提示）
+3.39.0 扩充第 24 节 导入地图资源点镜像删除一致性 / 草稿卡片收起 / 二维码错误提示；
+3.40.0 扩充第 25 节 审查修复（跨地图 TMX 污染 / 未写入 TMX 的编辑被静默丢弃 / 历史索引 / 换图途中保存草稿 / 视图被重置等）、第 26 节 分步编辑进度 / 多边形顶点拖动）
 
 用 Playwright + Chromium 加载 assets 目录里的真实前端，点击真实按钮、跑真实的 WASM 引擎，
 断言 3.14.0 修复的缺陷与新增功能。与 tools/smoke-test.mjs（只检查静态资源）互补。
@@ -185,9 +186,9 @@ async def sec11(b, base):
     await pg.wait_for_function("!document.getElementById('healthBadge').hidden && window.__tmx.health.score!=null", timeout=8000)
     await pg.wait_for_timeout(600)
     r = await pg.evaluate("[window.__tmx.health.score, window.__tmx.analyzeMap().score, +document.querySelector('#healthBadge .hb-num').textContent]")
-    await pg.evaluate("window.__tmx.removeSpawnIndex(0)")
-    await pg.wait_for_function("window.__tmx.health.sig===''||true", timeout=1000)
-    await pg.wait_for_timeout(2200)
+    # 3.40.0：徽章 0.9 秒防抖后等浏览器空闲（最多再等 1.5 秒）才计算，固定等 2.2 秒在慢机器上会偶发失败；改为等它真正刷新
+    sig = await pg.evaluate("window.__tmx.health.sig"); await pg.evaluate("window.__tmx.removeSpawnIndex(0)")
+    await pg.wait_for_function("s=>window.__tmx.health.sig!==''&&window.__tmx.health.sig!==s", arg=sig, timeout=8000); await pg.wait_for_timeout(150)
     r2 = await pg.evaluate("[window.__tmx.health.score, window.__tmx.analyzeMap().score, document.querySelector('#healthBadge .hb-delta').textContent]")
     await pg.click('#healthBadge')
     # 3.26.0：体检弹窗异步打开，负载高时 500ms 内可能还没出现 —— 等它真正显示，避免 Esc 早于弹窗导致后续用例被遮挡
@@ -250,6 +251,8 @@ async def sec12(b, base):
     T = "window.__tmx"
     # 12a 多步生成（大地图 4 步）中途取消：整张回滚到生成前的地图，导出的 TMX 不被「0 个出生点」覆盖
     await gen(pg, w=120, players=4, mirror='vertical', res=8)
+    # 3.40.0：先写回出生点再读长度。生成前的备份会写回一次，约 2% 的地图写回后压缩长度会变几个字节，旧写法因此偶发失败
+    await pg.evaluate(f"{T}.syncTmxUnits()")
     before = await pg.evaluate(f"[{T}.S.snapshot.meta.width, {T}.S.lastTmx.length, {T}.currentSpawns().map(p=>p.join(',')).join(';')]")
     await pg.evaluate("(()=>{const s=(id,v)=>{const e=document.getElementById(id);e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}))};s('width',800);s('height',800)})()")
     await pg.evaluate("document.getElementById('generate').click()")
@@ -1227,7 +1230,7 @@ async def sec23(b, base):
     bad = await pg.evaluate("__tmx.cmdkJumps('999 1')[0].c.bad")
     check('23o 坐标牌 / 命令面板：输入「40 150」跳到该格，「p7」选中玩家 7，越界给出提示', t == '跳到坐标 40, 150' and r == [40, 150] and t2 == '跳到玩家 7' and sel == 6 and bad is True, f'{t} {r} {t2} {sel} {bad}')
     # 23p 英文界面下按屏幕上的英文标题搜索
-    await pg.evaluate("I18N.set('en')"); await pg.wait_for_timeout(200); title = await pg.evaluate("I18N.t('地图体检')"); await pg.keyboard.press('Control+k'); await pg.wait_for_timeout(200); await pg.keyboard.type(title)
+    await pg.evaluate("I18N.set('en')"); await pg.wait_for_timeout(200); title = await pg.evaluate("I18N.t('地图体检')"); await pg.keyboard.press('Control+k'); await pg.wait_for_function("document.activeElement?.id==='cmdkInput'"); await pg.keyboard.type(title)
     r = await pg.inner_text('.cmdk-item.active .cmdk-t'); await pg.keyboard.press('Escape'); await pg.evaluate("I18N.set('zh-CN')"); await pg.wait_for_timeout(150)
     check('23p 英文界面下可用英文标题搜索命令', r.lower() == title.lower() and title != '地图体检', f'{title} / {r}')
     await pg.evaluate("I18N.set('en')"); await pg.evaluate("__tmx.removeSpawnIndex(0)"); await pg.wait_for_timeout(250)
@@ -1273,10 +1276,12 @@ async def sec23(b, base):
     pg = await new_page(b, base); await pg.click('#animToggle'); await gen(pg, w=100, players=4, mirror='vertical', res=6); await pg.evaluate("__tmx.removeSpawnIndex(0)"); s0 = await pg.evaluate("__tmx.currentSpawns().map(String).join(';')"); await pg.evaluate(CLEAR)
     coast = "document.querySelector('[data-act=run_coastline]').click()"; shown = "document.getElementById('modal').classList.contains('show')"
     await pg.evaluate(coast); await settle(pg); m1 = await pg.evaluate(shown); act = await pg.evaluate("[...document.querySelectorAll('.toast-act')].map(x=>x.textContent)")
-    await pg.evaluate(coast); await settle(pg); m2 = await pg.evaluate(shown)
-    await pg.evaluate("__tmx.S.brushOps.push({stroke:{points:[[5,5]],value:1,brush_size:1}})"); await pg.evaluate(coast); await pg.wait_for_timeout(450); m3 = await pg.evaluate(shown); await pg.keyboard.press('Escape'); await idle(pg, 300)
+    # 3.40.0：找回的是完整的原图；动过手的未完成地图连同分步进度自动备份，不再打断询问，可以一键找回继续画
     await pg.evaluate("__tmx.restorePrevious()"); await idle(pg, 300); s1 = await pg.evaluate("__tmx.currentSpawns().map(String).join(';')")
-    check('23s 重跑「① 海岸线」：完整地图先备份可找回；反复试形状不打扰；画过墙才询问', [m1, m2, m3] == [False, False, True] and '找回上一张' in act and s0 == s1, f'{m1} {m2} {m3} {act} {s0 == s1}')
+    await pg.evaluate(coast); await settle(pg); await pg.evaluate(coast); await settle(pg); m2 = await pg.evaluate(shown)
+    await pg.evaluate("__tmx.S.brushOps.push({m:'vertical',stroke:{points:[[5,5]],value:1,brush_size:1}})"); await pg.evaluate(coast); await settle(pg); m3 = await pg.evaluate(shown); n3 = await pg.evaluate("__tmx.S.brushOps.length")
+    await pg.evaluate("__tmx.restorePrevious()"); await idle(pg, 300); n4 = await pg.evaluate("[__tmx.S.brushOps.length,__tmx.mapUnfinished(),__tmx.canReplay()]")
+    check('23s 重跑「① 海岸线」：完整地图先备份可找回；反复试形状不打扰；画过墙的未完成地图自动备份并可找回继续编辑', [m1, m2, m3] == [False, False, False] and '找回上一张' in act and s0 == s1 and n3 == 0 and n4 == [1, True, True], f'{m1} {m2} {m3} {act} {s0 == s1} {n3} {n4}')
     # 23t 择优：最后一张之后引擎又动过，则不允许分步编辑
     await gen(pg, w=80, players=2, mirror='vertical', res=4); await pg.evaluate("""()=>{const E=__tmx.Engine,o=E.call.bind(E);let n=0;window.__restore=()=>{E.call=o};
       E.call=async(a,...r)=>{if(a==='quick_generate'&&++n>=4){await o('clear_resource');throw new Error('模拟：最后一张生成失败')}return o(a,...r)}}""")
@@ -1351,6 +1356,267 @@ async def sec24(b, base):
     check('3.39.0 测试过程无页面错误', not pg.errors, str(pg.errors[:3]))
     await pg.context.close()
 
+async def sec25(b, base):
+    # —— 25. 3.40.0：阶段审查修复（每一项都先在 3.39.0 上复现过）——
+    pg = await new_page(b, base); await pg.click('#animToggle')
+    IMPORT = """async()=>{const f=new File([window.__A],'foo.tmx');const dt=new DataTransfer();dt.items.add(f);const i=document.getElementById('tmxFile');i.files=dt.files;i.dispatchEvent(new Event('change',{bubbles:true}))}"""
+    TITLE = "()=>{const m=document.getElementById('modal');return !m.hidden&&m.classList.contains('show')?document.getElementById('modalTitle').textContent:''}"
+    REDRAWS = """async()=>{let n=0;const P=CanvasRenderingContext2D.prototype,o=P.clearRect;P.clearRect=function(...a){if(this.canvas.id==='minimap')n++;return o.apply(this,a)};await new Promise(r=>setTimeout(r,1500));P.clearRect=o;return n}"""
+    async def stroke(dx=40):
+        await pg.evaluate("document.querySelector('#toolPalette [data-tool=brush]').click()")
+        x, y = await pg.evaluate("()=>{const r=document.getElementById('map').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]}")
+        await pg.mouse.move(x - dx, y); await pg.mouse.down(); await pg.mouse.move(x + dx, y, steps=6); await pg.mouse.up(); await settle(pg)
+    async def act(name): await pg.evaluate("a=>document.querySelector(`[data-act=${a}]`).click()", name); await settle(pg)
+
+    # 25a 对称检查图层：换成不对称的地图后不再画旧对称轴，也不会持续重绘
+    await gen(pg, w=100, players=4, mirror='vertical', res=6)
+    await pg.evaluate("__tmx.setSymmetryLayer(true,{quiet:true})"); await pg.wait_for_timeout(700)
+    await gen(pg, w=100, players=4, mirror='none', res=6); await pg.wait_for_timeout(1200)
+    r = await pg.evaluate("""async()=>{const P=CanvasRenderingContext2D.prototype,o=P.setLineDash;let n=0;P.setLineDash=function(a){if(a.length===2&&a[0]===10&&a[1]===7)n++;return o.call(this,a)};__tmx.renderMap();P.setLineDash=o;return n}""")
+    n = await pg.evaluate(REDRAWS); await pg.evaluate("__tmx.setSymmetryLayer(false,{quiet:true})")
+    check('25a 对称检查：新地图不对称时不残留旧对称轴，画布不空转重绘', r == 0 and n <= 2, f'axis={r} redraws={n}')
+
+    # 25b 导入地图不能画出「只在画布上」的多边形
+    await pg.evaluate("async()=>{await __tmx.syncTmxUnits();window.__A=__tmx.S.lastTmx.slice()}"); await pg.evaluate(IMPORT); await settle(pg)
+    r = await pg.evaluate("""()=>{const T=__tmx,S=T.S;T.setMode('wizard');document.querySelector('#toolPalette [data-tool=polygon]').click();
+      for(const [row,col] of [[20,20],[20,50],[50,50],[50,20],[20,20]])T.polygonClickAt({row,col});return [S.polygons.length,!!S.drawingPolygon,S.history.length]}""")
+    check('25b 导入地图点多边形：给出说明，不留下导出文件里没有的图形和空撤销记录', r == [0, False, 0], str(r))
+
+    # 25c 手动补齐近家资源：一步撤销 / 重做；写回后没有单位压在资源池上
+    r = await pg.evaluate("""async()=>{const T=__tmx,S=T.S,wait=()=>new Promise(r=>setTimeout(r,900)),N=()=>S.snapshot.resource_positions.length,F=async()=>(await T.parseTmx(S.lastTmx)).resources.length;
+      const old=S.nearRes;S.nearRes={enabled:true,perSpawn:10,min:4,max:12};const n0=N();document.getElementById('nearResFill').click();await wait();const n1=N(),h=S.history.slice();
+      await T.syncTmxUnits();const xml=new DOMParser().parseFromString(new TextDecoder().decode(S.lastTmx),'text/xml'),W=Number(xml.documentElement.getAttribute('width'));
+      const e=[...xml.querySelectorAll('layer')].find(l=>l.getAttribute('name')==='Units').querySelector('data'),raw=Uint8Array.from(atob(e.textContent.trim()),c=>c.charCodeAt(0));
+      const u=new Uint32Array(await new Response(new Response(raw).body.pipeThrough(new DecompressionStream(e.getAttribute('compression')==='zlib'?'deflate':'gzip'))).arrayBuffer());
+      let hit=0;for(const [r,c] of S.snapshot.resource_positions)for(let a=-1;a<=1;a++)for(let b=-1;b<=1;b++)if(u[(r+a)*W+c+b])hit++;
+      const f1=await F();await T.globalUndo();await wait();const n2=N(),f2=await F();await T.globalRedo();await wait();const n3=N(),f3=await F();await T.globalUndo();await wait();S.nearRes=old;return {n0,n1,h,hit,f1,n2,f2,n3,f3}}""")
+    check('25c 手动补齐近家资源：可撤销 / 重做且 TMX 同步，建造者不压在资源池上',
+          r['n1'] > r['n0'] and r['h'] == ['resource'] and r['hit'] == 0 and r['f1'] == r['n1'] == r['n3'] == r['f3'] and r['n2'] == r['n0'] == r['f2'], str(r))
+
+    # 25d 未完成的地图上补近家资源，不改动上一张完整地图的 TMX
+    await gen(pg, w=120, players=4, mirror='vertical', res=6); await pg.evaluate("async()=>{await __tmx.syncTmxUnits();window.__A=__tmx.S.lastTmx.slice()}")
+    await pg.evaluate("__tmx.setMode('wizard')")
+    for a in ('run_coastline', 'run_height_ocean'): await act(a)
+    await pg.click('#ccRandom'); await settle(pg)
+    n0 = await pg.evaluate("__tmx.S.snapshot.resource_positions.length")
+    await pg.evaluate("document.getElementById('nearResFill').click()"); await pg.wait_for_timeout(900)
+    r = await pg.evaluate("()=>{const S=__tmx.S,A=window.__A;return [__tmx.mapUnfinished(),S.lastTmx.length===A.length&&S.lastTmx.every((v,i)=>v===A[i]),S.snapshot.resource_positions.length]}")
+    await pg.evaluate("__tmx.globalUndo()"); await pg.wait_for_timeout(500); n2 = await pg.evaluate("__tmx.S.snapshot.resource_positions.length")
+    check('25d 未完成的地图补近家资源：上一张完整地图的 TMX 逐字节不变，画布上的点可撤销', r[0] and r[1] and r[2] > n0 and n2 == n0, f'{n0} {r} {n2}')
+
+    # 25e 未写进 TMX、又没有步骤记录的手动编辑（快速生成的经典地图上画墙）：导入 / 历史恢复 / 择优之前先确认，取消后编辑原样保留；没有手动编辑时不打扰
+    await pg.evaluate("__tmx.setMode('quick')"); await gen(pg, w=120, players=4, mirror='vertical', res=6); await pg.evaluate("__tmx.setMode('wizard')"); await pg.wait_for_timeout(400)
+    await stroke(); titles = []
+    ST = "[__tmx.S.brushOps.length,__tmx.S.source,__tmx.S.snapshotEpoch===__tmx.S.engineEpoch]"
+    s0 = await pg.evaluate(ST)
+    hid = await pg.evaluate("async()=>(await __tmx.HistoryStore.list())[0]?.id")
+    for js in (IMPORT, "()=>{void __tmx.generateBestOf()}", "()=>{void __tmx.restorePrevious()}"):
+        await pg.evaluate(js); await pg.wait_for_timeout(450); titles.append(await pg.evaluate(TITLE)); await pg.keyboard.press('Escape'); await pg.wait_for_timeout(400)
+    s1 = await pg.evaluate(ST)
+    await pg.evaluate("()=>{void __tmx.showHistory()}"); await pg.wait_for_timeout(400); await pg.click('.hist-restore'); await pg.wait_for_timeout(500); titles.append(await pg.evaluate(TITLE))
+    await pg.click('#modal .modal-actions button.danger'); await settle(pg); s2 = await pg.evaluate(ST)
+    await pg.evaluate(IMPORT); await pg.wait_for_timeout(400); quiet = await pg.evaluate(TITLE); await settle(pg)
+    check('25e 未写进 TMX 的编辑：导入 / 择优 / 找回 / 历史恢复都先确认，取消不丢编辑，确认后正常替换，无编辑时不打扰',
+          bool(hid) and titles == ['放弃当前地图的改动？'] * 4 and s0 == s1 == [1, 'engine', True] and s2[1] == 'import' and quiet == '', f'{titles} {s0} {s1} {s2} {quiet!r}')
+
+    # 25f 历史索引：写满后不留空条目；读取失败不覆盖原有索引
+    r = await pg.evaluate("""async()=>{const T=__tmx,H=T.HistoryStore,P=T.ProjectStore,mk=(id,i)=>({id,at:i,name:id,payload:{tmx:new Uint8Array(10)}}),ids=async()=>(await H.list()).map(e=>e.id);
+      await H.clear();for(let i=0;i<9;i++)await H.add(mk('h'+i,i));const put=P.put;P.put=function(k,v){return String(k).startsWith('tmx_history_p_')?Promise.reject(new DOMException('q','QuotaExceededError')):put.call(P,k,v)};
+      let e1='';try{await H.add(mk('new',99))}catch(e){e1=e.name}P.put=put;const left=await ids();let dead=0;for(const id of left)if(!(await H.get(id)))dead++;
+      const get=P.get;let once=true;P.get=function(k){if(once&&k==='tmx_history_idx_v2'){once=false;return Promise.reject(new DOMException('x','UnknownError'))}return get.call(P,k)};let e2='';try{await H.add(mk('n2',100))}catch(e){e2=e.name}P.get=get;
+      const after=await ids();await H.add(mk('n3',101));const ok=(await ids())[0]==='n3';await H.clear();return {e1,left:left.length,dead,e2,same:after.join()===left.join(),ok}}""")
+    check('25f 版本历史：空间不足时索引与载荷一致，读取失败不会用空索引覆盖', r == {'e1': 'QuotaExceededError', 'left': 3, 'dead': 0, 'e2': 'UnknownError', 'same': True, 'ok': True}, str(r))
+
+    # 25g 生成途中切后台：草稿保留手动队伍与配方码；生成结束后的保存是新地图
+    await pg.evaluate("__tmx.setMode('quick')"); await gen(pg, w=120, players=6, mirror='vertical', res=6)
+    r = await pg.evaluate("""async()=>{const T=__tmx,S=T.S,D=()=>T.ProjectStore.get('current'),tick=ms=>new Promise(r=>setTimeout(r,ms));const e=document.querySelector('.spawn-team');e.value=e.value==='A'?'B':'A';e.onchange();
+      await T.saveProject(true);const a=await D();document.getElementById('generate').click();await tick(300);[...document.querySelectorAll('#modal .modal-actions button')].pop().click();
+      for(let i=0;i<400&&S.teamOverrides.size;i++)await tick(2);const locked=S.locked;await window.__onAppPause();const b=await D();
+      for(let i=0;i<400&&S.locked;i++)await tick(50);await T.saveProject(true);const c=await D();return {locked,a:a.teamOverrides.length,b:b.teamOverrides?.length,recipe:!!b.recipe&&b.recipe===a.recipe,fresh:c.recipe!==undefined&&c.teamOverrides.length===0&&c.tmx.length===S.lastTmx.length}}""")
+    check('25g 生成途中切后台：草稿保留手动队伍与配方码，生成完成后保存的是新地图', r == {'locked': True, 'a': 1, 'b': 1, 'recipe': True, 'fresh': True}, str(r)); await settle(pg)
+
+    # 25h 笔画绕出地图再进来不连成墙；贴边抖动不留缺口
+    await pg.evaluate("__tmx.resetAll({keepParams:true})"); await pg.evaluate("__tmx.setMode('wizard')")
+    await pg.evaluate("()=>{for(const [i,v] of [['width',60],['height',60],['mirror','none']]){const e=document.getElementById(i);e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}))}}")
+    await act('run_coastline'); await pg.evaluate("document.querySelector('#toolPalette [data-tool=brush]').click()")
+    ox, oy = await pg.evaluate("()=>{const v=__tmx.S.view,r=document.getElementById('map').getBoundingClientRect();v.zoom=6;v.x=(r.width-360)/2;v.y=(r.height-360)/2;v.fitted=false;__tmx.renderMap();return [r.left+v.x,r.top+v.y]}")
+    at = lambda c, r: (ox + (c + .5) * 6, oy + (r + .5) * 6)
+    WALLS = "([a,b,c,d])=>{const m=__tmx.getMatrix('wall_matrix',__tmx.S.snapshot);let n=0;for(let r=a;r<=b;r++){let hit=0;for(let q=c;q<=d;q++)if(m.data[r*60+q]===1)hit=1;n+=hit}return n}"
+    await pg.mouse.move(*at(5, 3)); await pg.mouse.down()
+    for c, r_, st in ((2, 3, 3), (-6, 3, 4), (-6, 55, 6), (5, 55, 6)): await pg.mouse.move(*at(c, r_), steps=st)
+    await pg.mouse.up(); await settle(pg); far = await pg.evaluate(WALLS, [8, 50, 0, 6])
+    await pg.mouse.move(*at(56, 10)); await pg.mouse.down()
+    for c, r_ in ((58, 14), (58, 16), (61, 17), (58, 18), (57, 24)): await pg.mouse.move(*at(c, r_), steps=2)
+    await pg.mouse.up(); await settle(pg); near = await pg.evaluate(WALLS, [10, 24, 53, 59])
+    check('25h 画笔绕出地图再进来不会凭空多出一道墙，贴边抖动仍保持连续', far == 0 and near == 15, f'far={far} near={near}')
+
+    # 25o 放大后做分步编辑（画墙 / 撤销 / 重做 / 重算高度），视图保持不动；重新生成仍会适应画布
+    VIEW = "()=>{const v=__tmx.S.view;return [v.zoom,v.x,v.y,v.fitted]}"
+    await pg.evaluate("()=>{const v=__tmx.S.view;v.zoom=14;v.x=-120;v.y=-90;v.fitted=false;__tmx.renderMap()}"); v0 = await pg.evaluate(VIEW)
+    await stroke(); v1 = await pg.evaluate(VIEW)
+    for f in ('globalUndo', 'globalRedo'): await pg.evaluate(f"__tmx.{f}()"); await settle(pg)
+    await act('run_height_ocean'); v2 = await pg.evaluate(VIEW)
+    await pg.evaluate("__tmx.setMode('quick')"); await gen(pg, w=100, players=4, mirror='vertical', res=6); v3 = await pg.evaluate(VIEW)
+    check('25o 放大后画墙 / 撤销 / 重做 / 重算高度都不改变视图，新地图仍自动适应画布', v0 == v1 == v2 and v3[3] is True, f'{v0} {v1} {v2} {v3}')
+
+    # 25i 输入法组字中的回车不执行命令、不提交弹窗；组字结束后的回车照常
+    r = await pg.evaluate("""async()=>{const T=__tmx,tick=ms=>new Promise(r=>setTimeout(r,ms)),key=(el,c)=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:c,keyCode:c?229:13,bubbles:true,cancelable:true}));
+      T.openCmdk();await tick(150);const i=document.getElementById('cmdkInput');i.value='wangge';i.dispatchEvent(new Event('input'));const g=T.S.layers.grid;key(i,true);await tick(300);const a=T.S.layers.grid===g&&!document.getElementById('cmdk').hidden;key(i,false);await tick(400);const b=T.S.layers.grid!==g;T.S.layers.grid=g;
+      let got=null;T.uiChoice('改名','<input id="promptInput">',[{key:'cancel',label:'取消'},{key:'ok',label:'确定',primary:true}]).then(k=>got=k);await tick(150);const p=document.getElementById('promptInput');key(p,true);await tick(80);const c=got;key(p,false);await tick(80);return {a,b,c,d:got}}""")
+    check('25i 输入法组字中的回车不会误执行命令 / 误提交弹窗', r == {'a': True, 'b': True, 'c': None, 'd': 'ok'}, str(r)); await pg.wait_for_timeout(300)
+
+    # 25j 文件名截断不切开表情；配方码紧跟英文也能识别，改动仍被校验拒绝
+    r = await pg.evaluate("""async()=>{const T=__tmx,n=document.getElementById('mapName');const o=window.DesktopBridge;await T.loadTmxBytes(window.__A.slice(),'x.tmx');n.value='a'.repeat(79)+'😀尾';let names=[],err='';
+      window.DesktopBridge={saveFile:async(b,name)=>{names.push(encodeURIComponent(name));return {ok:true,name,path:'/x',desktop:true}},reveal(){},savedToast(){}};try{await T.exportPair()}catch(e){err=e.message}window.DesktopBridge=o;n.value='';
+      const c=T.encodeRecipe(),w=T.encodeRecipe({...T.recipeData(),grid:Array.from({length:9},(_,i)=>Array.from({length:9},(_,j)=>(i+j)%2))}),d=x=>T.decodeRecipe(x);
+      return {files:names.length,err,adj:!!d('试试'+c+'-by-Tom').data,wide:d(w+'_v2').data?.grid.length,same:d(c+'xyz').code===c,bad:!!d(c.slice(0,20)+(c[20]==='A'?'B':'A')+c.slice(21)+'-by').error,short:!!d(c.slice(0,-1)).error}}""")
+    check('25j 长文件名不切开表情符号；配方码后紧跟字母仍可识别且校验有效', r == {'files': 2, 'err': '', 'adj': True, 'wide': 9, 'same': True, 'bad': True, 'short': True}, str(r))
+
+    # 25k 形态总览按各形态的推荐主题着色
+    r = await pg.evaluate("""async()=>{const T=__tmx,W=T.ShapeWorker,o=W.call,seen=[];W.call=function(a,p,f){seen.push(p.theme===TerrainShapes.SHAPE_MAP.get(p.shape).theme);return o.call(this,a,p,f)};T.shapeState.auto=true;void T.showShapeOverview();await new Promise(r=>setTimeout(r,1500));W.call=o;return seen}""")
+    check('25k 形态总览：预览带上推荐主题，配色与选用后一致', len(r) > 1 and all(r), str(r))
+    # 25l 弹窗内 Tab 循环，不跑到背后的页面
+    inside = []
+    for k in ['Tab'] * 6 + ['Shift+Tab'] * 8:
+        await pg.keyboard.press(k); inside.append(await pg.evaluate("!!document.activeElement.closest('#modal')"))
+    check('25l 弹窗打开时 Tab / Shift+Tab 只在弹窗内循环', all(inside), str(inside))
+    await pg.keyboard.press('Escape'); await pg.wait_for_timeout(300)
+    check('25 测试过程无页面错误', not pg.errors, str(pg.errors[:3]))
+    await pg.context.close()
+    # 25m 减少动态效果：只点了测距起点时画布不再持续重绘；25n 英文界面下新确认框已翻译
+    ctx = await b.new_context(viewport={'width': 1366, 'height': 860}, reduced_motion='reduce', locale='en-US'); pg = await ctx.new_page()
+    await pg.goto(base); await pg.wait_for_function("!!window.__tmx && __tmx.Engine.seq>0 && !document.getElementById('splash')?.offsetParent", timeout=30000); await pg.wait_for_timeout(800)
+    await gen(pg, w=100, players=4, mirror='vertical', res=6); await pg.wait_for_timeout(1500)
+    await pg.evaluate("()=>{const T=__tmx;T.setMeasure(true,{quiet:true});T.measure.a={r:40,c:40,label:''};T.renderMap()}"); n = await pg.evaluate(REDRAWS)
+    check('25m 减少动态效果：测距起点静态显示，画布不空转', n <= 1, str(n))
+    r = await pg.evaluate("""async()=>{const T=__tmx,S=T.S;window.__A=S.lastTmx.slice();T.setMeasure(false,{quiet:true});S.tmxDirty=true;S.brushOps=[{stroke:{}}];void T.restorePrevious;void T.generateBestOf();await new Promise(r=>setTimeout(r,500));const t=document.getElementById('modalTitle').textContent+document.getElementById('modalBody').textContent+[...document.querySelectorAll('#modal .modal-actions button')].map(b=>b.textContent).join();return [document.documentElement.lang,/[\u4e00-\u9fff]/.test(t),t]}""")
+    check('25n 英文界面：新增确认框完整翻译', r[0].startswith('en') and not r[1] and r[2].startswith('Discard changes to the current map?'), str(r))
+    await ctx.close()
+
+async def sec26(b, base):
+    # —— 26. 3.40.0：分步编辑进度（保存 / 恢复 / 引擎重连）与多边形顶点拖动 ——
+    pg = await new_page(b, base); await pg.click('#animToggle')
+    # 地形 / 墙体 / 步骤 / 资源点 / 出生点 / 笔触数 / 能否继续编辑；两次相同 = 恢复得一模一样
+    SIG = """()=>{const T=__tmx,S=T.S,s=S.snapshot,M=k=>T.matrixSig(T.getMatrix(k,s));return JSON.stringify([M('height_map')||M('coastline_height_map'),M('wall_matrix'),s.meta.completed_step,(s.resource_positions||[]).map(String).sort(),T.currentSpawns(),S.brushOps.length,S.polygons,S.source,S.snapshotEpoch===S.engineEpoch,T.canReplay()])}"""
+    TRIP = """async()=>{const T=__tmx,p=T.projectPayload();T.S.locked=true;try{await T.resetAll({keepParams:true});await T.restoreProject(p,'x')}finally{T.S.locked=false;document.getElementById('busy').hidden=true}}"""
+    async def act(name): await pg.evaluate("a=>document.querySelector(`[data-act=${a}]`).click()", name); await settle(pg)
+    async def click(i): await pg.evaluate("i=>document.getElementById(i).click()", i); await settle(pg)
+    async def stroke(dy=0):
+        await pg.evaluate("document.querySelector('#toolPalette [data-tool=brush]').click()")
+        x, y = await pg.evaluate("()=>{const r=document.getElementById('map').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]}")
+        await pg.mouse.move(x - 60, y + dy); await pg.mouse.down(); await pg.mouse.move(x + 50, y + dy + 20, steps=6); await pg.mouse.up(); await settle(pg)
+    async def same():
+        # 已完成的地图恢复时直接打开 TMX（快），点「恢复分步编辑」才重放；未完成的地图打开时就重放
+        a = await pg.evaluate(SIG); await pg.evaluate(TRIP); st = json.loads(a); fast = await pg.evaluate("[__tmx.S.source,__tmx.canReplay()]")
+        want = ['import', True] if st[2] == 5 and not await pg.evaluate("__tmx.S.tmxDirty") else ['engine', True]
+        if fast[0] == 'import': await pg.evaluate("__tmx.reviveSteps()"); await settle(pg)
+        return fast == want and a == await pg.evaluate(SIG)
+    async def size(w, h): await pg.evaluate("a=>{for(const [i,v] of [['width',a[0]],['height',a[1]],['players',4],['resources',8],['mirror','vertical']]){const e=document.getElementById(i);e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}))}}", [w, h])
+
+    # 26a 画笔流程逐步往返（含墙体吸附、完成后又改、再次完成）
+    await size(120, 100); await pg.evaluate("__tmx.setMode('wizard')"); res = []
+    await act('run_coastline'); res.append(await same())
+    await stroke(); await stroke(30); res.append(await same())
+    await pg.evaluate("document.getElementById('wallMagnetism').value=50"); await act('run_height_ocean'); await stroke(-40); res.append(await same())
+    await click('resRandom'); await click('ccRandom'); res.append(await same())
+    await act('run_finalize'); res.append(await same())
+    await stroke(60); res.append(await same())
+    await act('run_finalize'); res.append(await same())
+    check('26a 画笔流程：从海岸线到再次完成，每一步保存后恢复都逐格一致且能继续编辑', all(res) and len(res) == 7, str(res))
+    # 26b 恢复后接着改：撤销恢复前画的笔触、再画、重新完成，导出的 TMX 有新墙
+    await pg.evaluate("__tmx.globalUndo()"); await settle(pg); n1 = await pg.evaluate("__tmx.S.brushOps.length"); await stroke(-70); await act('run_finalize')
+    r = await pg.evaluate("async()=>{const T=__tmx,S=T.S,m=T.getMatrix('wall_matrix',S.snapshot);let w=0;for(const v of m.data)if(v===1)w++;const mk=await T.tmxTerrainMasks(S.lastTmx);return [S.brushOps.length,S.tmxDirty,w>0,mk.nCliff>0]}")
+    check('26b 恢复后可以继续撤销旧笔触、画新墙并重新完成，墙体写进 TMX', n1 == 3 and r == [4, False, True, True], f'{n1} {r}')
+    # 26c 多边形流程（带缺口）+ 近家资源 + 手动队伍
+    await size(120, 120); await act('run_coastline'); await pg.evaluate("document.querySelector('#toolPalette [data-tool=polygon]').click()"); await settle(pg)
+    c = await pg.evaluate("()=>{const T=__tmx,m=T.getMatrix('coastline_height_map',T.S.snapshot),W=120;for(let r=20;r<70;r++)for(let c=8;c<30;c++){let ok=true;for(let a=0;a<26&&ok;a+=5)for(let b=0;b<22;b+=5)if(m.data[(r+a)*W+c+b]<=0){ok=false;break}if(ok)return [r,c]}return [40,15]}")
+    await pg.evaluate("async([r,c])=>{const T=__tmx;for(const [a,b] of [[0,0],[0,22],[26,22],[26,0],[0,0]])T.polygonClickAt({row:r+a,col:c+b});T.S.selectedPolygonId=T.S.polygons[0].id;T.S.selectedEdgeIndex=1;document.getElementById('toggleGap').click()}", c); await pg.wait_for_timeout(700)
+    await act('run_height_ocean'); await click('resRandom'); await click('ccRandom'); await act('run_finalize')
+    await pg.evaluate("()=>{const e=document.querySelector('.spawn-team');e.value=e.value==='A'?'B':'A';e.onchange()}"); ex = "[[...__tmx.S.teamOverrides],[...__tmx.S.nearResKeys].sort()]"
+    e0 = await pg.evaluate(ex); ok = await same(); e1 = await pg.evaluate(ex)
+    check('26c 多边形流程：分层、缺口、近家资源标记与手动队伍恢复一致', ok and e0 == e1 and len(e0[0]) == 1 and len(e0[1]) > 0 and await pg.evaluate("__tmx.S.polygons[0].edgeGaps[1]") is True, f'{ok} {e0} {e1}')
+
+    # 26d 顶点拖动：真实鼠标拖一个顶点 → 地形同步、一步撤销 / 重做；没拖动仍是选择；重合与越界
+    await pg.evaluate("document.querySelector('#toolPalette [data-tool=polygon]').click()"); await settle(pg)
+    XY = "i=>{const v=__tmx.S.view,q=__tmx.S.polygons[0].vertices[i],r=document.getElementById('map').getBoundingClientRect();return [r.left+v.x+(q[1]+.5)*v.zoom,r.top+v.y+(q[0]+.5)*v.zoom,v.zoom]}"
+    async def drag(i, dc, dr, release=True):
+        x, y, z = await pg.evaluate(XY, i); await pg.mouse.move(x, y); await pg.mouse.down(); await pg.mouse.move(x + dc * z / 2, y + dr * z / 2, steps=3); await pg.mouse.move(x + dc * z, y + dr * z, steps=3)
+        if release: await pg.mouse.up(); await pg.wait_for_timeout(700)
+    P0 = "__tmx.S.polygons[0].vertices"; W0 = "__tmx.matrixSig(__tmx.getMatrix('wall_matrix',__tmx.S.snapshot))"
+    v0, w0, h0, view0 = await pg.evaluate(P0), await pg.evaluate(W0), await pg.evaluate("__tmx.S.history.length"), await pg.evaluate("[__tmx.S.view.x,__tmx.S.view.y]")
+    x, y, _ = await pg.evaluate(XY, 2); await pg.mouse.move(x, y); await pg.wait_for_timeout(120); hot = await pg.evaluate("document.getElementById('map').classList.contains('on-vertex')")
+    await drag(2, 6, 5); v1, w1, h1 = await pg.evaluate(P0), await pg.evaluate(W0), await pg.evaluate("__tmx.S.history.length")
+    await pg.evaluate("__tmx.globalUndo()"); await pg.wait_for_timeout(600); v2, w2 = await pg.evaluate(P0), await pg.evaluate(W0)
+    await pg.evaluate("__tmx.globalRedo()"); await pg.wait_for_timeout(600); v3, w3 = await pg.evaluate(P0), await pg.evaluate(W0)
+    check('26d 拖动多边形顶点：只动这一个点，地形同步更新，算一步撤销 / 重做，画布不跟着平移', hot and v1[2] == [v0[2][0] + 5, v0[2][1] + 6] and [v1[0], v1[1], v1[3]] == [v0[0], v0[1], v0[3]] and w1 != w0 and h1 == h0 + 1 and (v2, w2) == (v0, w0) and (v3, w3) == (v1, w1) and view0 == await pg.evaluate("[__tmx.S.view.x,__tmx.S.view.y]"), f'{hot} {v0} {v1} {h0} {h1}')
+    h2 = await pg.evaluate("__tmx.S.history.length"); x, y, _ = await pg.evaluate(XY, 0); await pg.evaluate("__tmx.S.selectedPolygonId=null"); await pg.mouse.click(x, y); await pg.wait_for_timeout(150); picked = await pg.evaluate("__tmx.S.selectedPolygonId!=null")
+    r = await pg.evaluate("()=>{const T=__tmx,p=T.S.polygons[0],[a,b]=p.vertices;const dup=T.movePolygonVertex({id:p.id,i:0},{row:b[0],col:b[1]});const nop=T.movePolygonVertex({id:p.id,i:0},{row:a[0],col:a[1]});return [dup,nop,T.S.history.length]}")
+    await drag(0, -400, 0); edge = (await pg.evaluate(P0))[0]
+    check('26e 顶点上单击仍是选中；拖到另一个顶点上会拒绝且不留撤销记录；拖出地图停在边缘', picked and r == [False, False, h2] and edge == [v3[0][0], 0], f'{picked} {r} {h2} {edge}')
+    # 26f 正在画的多边形也能拖顶点，拖动后仍可闭合；导入的地图拖不动并说明原因
+    r = await pg.evaluate("async()=>{const T=__tmx,S=T.S;document.querySelector('[data-act=clear_all_polygons]').click();await new Promise(r=>setTimeout(r,700));for(const [row,col] of [[30,20],[30,40],[50,40]])T.polygonClickAt({row,col});const h=S.history.length,m=T.movePolygonVertex({id:S.drawingPolygon.id,i:1},{row:28,col:44});const mid=[S.drawingPolygon.vertices[1],S.history.length===h];T.polygonClickAt({row:30,col:20});await new Promise(r=>setTimeout(r,500));return [m,mid,S.polygons.length,S.polygons[0]?.vertices[1]]}")
+    check('26f 绘制途中可以拖动已点下的顶点，之后照常闭合', r == [True, [[28, 44], True], 1, [28, 44]], str(r))
+
+    # 26g 地形形态 / 超大地图：流水线生成的地图恢复后也能继续改地形；经典快速生成照旧按 TMX 载入
+    await pg.evaluate("__tmx.setMode('quick')"); await pg.evaluate("__tmx.selectShape('volcano',true)"); await gen(pg, w=140, players=4, mirror='vertical', res=8); a = await same(); hills = await pg.evaluate("__tmx.S.snapshot.meta.hill_drawing_mode")
+    await pg.evaluate("__tmx.selectShape('classic')"); await gen(pg, w=100, players=4, mirror='vertical', res=6); q = await pg.evaluate("[__tmx.canReplay(),__tmx.projectPayload().progress]"); await pg.evaluate(TRIP); src = await pg.evaluate("__tmx.S.source")
+    check('26g 地形形态地图恢复一致并保留高地；经典快速生成没有步骤记录，仍按 TMX 载入', a and hills == 'polygon' and q == [False, None] and src == 'import', f'{a} {hills} {q} {src}')
+
+    # 26n 成品地图恢复后先改出生点和资源点，再恢复分步编辑：这些改动与撤销记录都保留，再存一次仍带步骤
+    await pg.evaluate("__tmx.setMode('wizard')"); await size(100, 100); await pg.evaluate("document.getElementById('wallMagnetism').value=0"); await act('run_coastline'); await stroke(); await act('run_height_ocean'); await click('resRandom'); await click('ccRandom'); await act('run_finalize'); await pg.evaluate(TRIP)
+    r = await pg.evaluate("""async()=>{const T=__tmx,S=T.S,k=()=>JSON.stringify([T.currentSpawns(),S.snapshot.resource_positions.map(String).sort()]);T.removeSpawnIndex(0);const q=S.snapshot.resource_positions[0];await T.removeResourceAt({row:q[0],col:q[1]});await new Promise(r=>setTimeout(r,500));const a=k(),p=T.projectPayload().progress;
+      document.querySelector('[data-act=run_finalize]').click();await new Promise(r=>setTimeout(r,250));const ask=[...document.querySelectorAll('#toastBox .toast-act')].some(x=>x.textContent==='恢复分步编辑');await T.reviveSteps();const same=a===k();const h=S.history.slice();await T.globalUndo();await new Promise(r=>setTimeout(r,900));await T.globalUndo();
+      return [ask,same,h,!!p&&p.spawns.length===T.currentSpawns().length-1,S.source,T.currentSpawns().length]}"""); await settle(pg)
+    check('26n 成品恢复后先改出生点 / 资源点再恢复分步编辑：改动与撤销记录保留，点「完成」会引导恢复', r[0] and r[1] and r[2] == ['brush', 'spawn', 'resource'] and r[3] and r[4] == 'engine' and r[5] == 4, str(r))
+
+    # 26h 引擎被占用 / 重启后重连：编辑被拦下并给出「恢复分步编辑」，点一下即可继续；撤销记录不丢
+    await pg.evaluate("__tmx.setMode('wizard')"); await size(100, 100); await pg.evaluate("document.getElementById('wallMagnetism').value=0"); await act('run_coastline'); await stroke(); await act('run_height_ocean'); await stroke(25)
+    s0 = await pg.evaluate(SIG); await pg.evaluate("__tmx.Engine.restart('cancel')"); await pg.wait_for_timeout(900)
+    await pg.evaluate("__tmx.globalUndo()"); await pg.wait_for_timeout(300); k = await pg.evaluate("[__tmx.S.brushOps.length,__tmx.S.history.filter(x=>x==='brush').length,document.querySelectorAll('#toastBox .toast-act').length]")
+    await pg.evaluate("__tmx.globalUndo()"); await pg.wait_for_timeout(200); one = await pg.evaluate("[...document.querySelectorAll('#toastBox .toast-act')].filter(x=>x.textContent==='恢复分步编辑').length")
+    await pg.evaluate("[...document.querySelectorAll('#toastBox .toast-act')].find(x=>x.textContent==='恢复分步编辑').click()"); await settle(pg); s1 = await pg.evaluate(SIG)
+    await pg.evaluate("__tmx.globalUndo()"); await settle(pg); k2 = await pg.evaluate("__tmx.S.brushOps.length")
+    check('26h 引擎重启后：提示恢复分步编辑且不重复堆叠，恢复后画布不变、撤销可继续', k[:2] == [2, 2] and k[2] >= 1 and one == 1 and s0 == s1 and k2 == 1, f'{k} {one} {s0 == s1} {k2}')
+    # 26i 引擎失效的未完成地图直接导出：先重连再补完
+    await pg.evaluate("__tmx.Engine.restart('cancel')"); await pg.wait_for_timeout(900)
+    async with pg.expect_download() as dl:
+        await pg.evaluate("()=>{__tmx.S.lastTmx=__tmx.S.lastTmx||new Uint8Array(1);void __tmx.exportPair()}"); await pg.wait_for_timeout(400); await pg.click('#modal .modal-actions button:last-child')
+    name = (await dl.value).suggested_filename; await settle(pg)
+    r = await pg.evaluate("async()=>{const T=__tmx,t=await T.parseTmx(T.S.lastTmx);return [T.mapUnfinished(),t.rows,t.positions.length>0]}")
+    check('26i 引擎失效的未完成地图：导出时自动恢复并补完剩余步骤', name.endswith('.tmx') and r == [False, 100, True], f'{name} {r}')
+
+    # 26j 项目文件往返（底稿压缩成文本）、损坏的进度退回成品地图、没有成品时明确报错且画布不变
+    r = await pg.evaluate("""async()=>{const T=__tmx,S=T.S,o=window.DesktopBridge;let text='';window.DesktopBridge={saveFile:async(b,n)=>{text=new TextDecoder().decode(b);return {ok:true,name:n,path:'x',desktop:true}},reveal(){},savedToast(){}};await T.exportProject();window.DesktopBridge=o;window.__J=text;const p=JSON.parse(text);
+      return [typeof p.progress.base,text.length,p.version]}""")
+    LOAD = "async t=>{const f=new File([t],'p.json',{type:'application/json'}),d=new DataTransfer();d.items.add(f);const i=document.getElementById('tmxFile');i.files=d.files;i.dispatchEvent(new Event('change',{bubbles:true}))}"
+    a = await pg.evaluate(SIG); await pg.evaluate("__tmx.resetAll({keepParams:true})"); await pg.evaluate(LOAD, await pg.evaluate("window.__J")); await settle(pg); await pg.evaluate("__tmx.reviveSteps()"); await settle(pg); b1 = await pg.evaluate(SIG)
+    bad = await pg.evaluate("()=>{const p=JSON.parse(window.__J);p.progress.ops=[{m:'vertical',stroke:{points:[[9999,1]],value:1,brush_size:3}}];return JSON.stringify(p)}"); await pg.evaluate(LOAD, bad); await settle(pg); f1 = await pg.evaluate("[__tmx.S.source,__tmx.dims().join()]")
+    bad = await pg.evaluate("()=>{const p=JSON.parse(window.__J);p.tmx=null;p.progress.base='AAAA';return JSON.stringify(p)}"); c0 = await pg.evaluate(SIG); await pg.evaluate(LOAD, bad); await settle(pg)
+    f2 = await pg.evaluate("[...document.querySelectorAll('#toastBox .toast span')].map(x=>x.textContent).some(t=>/项目导入失败：分步编辑进度已损坏/.test(t))")
+    check('26j 项目文件：导出再导入一致；进度损坏时退回成品地图；没有成品时报错且画布不变', r[0] == 'string' and r[2] == 3400 and a == b1 and f1 == ['import', '100,100'] and f2 and c0 == await pg.evaluate(SIG), f'{r} {a == b1} {f1} {f2}')
+
+    # 26k 恢复途中取消：原来的地图与参数不变，之后仍可重连
+    await act('run_coastline'); await stroke(); s0 = await pg.evaluate(SIG)
+    r = await pg.evaluate("""async()=>{const T=__tmx,E=T.Engine,o=E.call;const p=JSON.parse(window.__J);p.params.width=140;let n=0;E.call=function(...a){if(++n===3)document.getElementById('busyCancel').click();return o.apply(this,a)};
+      T.S.locked=true;let err='';try{await T.restoreProject({...p,tmx:null},'x')}catch(e){err=e.message}finally{T.S.locked=false;E.call=o;document.getElementById('busy').hidden=true}return [err,document.getElementById('width').value]}""")
+    await pg.wait_for_timeout(700); s1 = await pg.evaluate(SIG); await pg.evaluate("__tmx.reviveSteps()"); await settle(pg)
+    check('26k 恢复途中取消：画布与参数保持原样，可再次恢复编辑', r == ['操作已取消', '100'] and json.loads(s0)[:8] == json.loads(s1)[:8] and s0 == await pg.evaluate(SIG), f'{r} {s0 == s1}')
+    check('26 测试过程无页面错误', not pg.errors, str(pg.errors[:3])); await pg.context.close()
+
+    # 26l 从没完成过任何地图：分步画到一半关掉，重开后草稿卡片出现，点开接着画
+    ctx = await b.new_context(viewport={'width': 1366, 'height': 860}, locale='zh-CN'); pg = await ctx.new_page(); pg.errors = []; pg.on('pageerror', lambda e: pg.errors.append(str(e)))
+    async def load(): await pg.goto(base); await pg.wait_for_function("/本地运行/.test(document.getElementById('runtime').textContent)", timeout=30000); await pg.wait_for_timeout(700)
+    await load(); await pg.click('#animToggle'); await pg.evaluate("__tmx.setMode('wizard')"); await size(100, 100); await act('run_coastline'); await stroke(); s0 = await pg.evaluate(SIG); await pg.wait_for_timeout(2400); st = await pg.inner_text('#saveStatus')
+    await load(); card = await pg.evaluate("!document.getElementById('draftCard').hidden"); await pg.click('#draftCard'); await settle(pg); s1 = await pg.evaluate(SIG); await stroke(20); n = await pg.evaluate("__tmx.S.brushOps.length")
+    check('26l 分步画到一半关掉重开：草稿卡片出现，恢复后一致并能接着画', card and s0 == s1 and n == 2 and '含分步编辑进度' in st and not pg.errors, f'{card} {s0 == s1} {n} {st} {pg.errors[:2]}'); await ctx.close()
+
+    # 26m 触屏拖动顶点（合成 touch 指针）：出现放大镜，长按计时不误触发
+    pg = await new_page(b, base, w=390, h=780, touch=True); await pg.evaluate("__tmx.S.animate=false"); await pg.evaluate("__tmx.setMode('wizard')"); await size(80, 80); await act('run_coastline')
+    r = await pg.evaluate("""async()=>{const T=__tmx,S=T.S,c=document.getElementById('map'),tick=ms=>new Promise(r=>setTimeout(r,ms));document.querySelector('#toolPalette [data-tool=polygon]').click();await tick(300);for(const [row,col] of [[20,20],[20,50],[50,50],[50,20],[20,20]])T.polygonClickAt({row,col});await tick(600);
+      const R=c.getBoundingClientRect(),v=S.view,at=(r,k)=>({clientX:R.left+v.x+(k+.5)*v.zoom,clientY:R.top+v.y+(r+.5)*v.zoom}),ev=(t,p)=>c.dispatchEvent(new PointerEvent(t,{pointerId:7,pointerType:'touch',isPrimary:true,button:0,buttons:1,bubbles:true,cancelable:true,...p}));
+      ev('pointerdown',at(50,50));for(let i=1;i<=6;i++){ev('pointermove',at(50+i,50+i));await tick(20)}const lens=!document.getElementById('loupe').hidden;await tick(620);ev('pointerup',at(56,56));await tick(500);return [lens,S.polygons.length,S.polygons[0].vertices[2]]}""")
+    check('26m 触屏：拖动顶点时出现放大镜，按住不放也不会触发长按操作', r == [True, 1, [56, 56]] and not pg.errors, f'{r} {pg.errors[:2]}'); await pg.context.close()
+
 async def main():
     srv = serve(); base = f'http://127.0.0.1:{srv.server_address[1]}/index.html?debug'
     async with async_playwright() as p:
@@ -1359,6 +1625,12 @@ async def main():
         launch_opts = {'args': ['--no-sandbox']}
         if browser_exe: launch_opts['executable_path'] = browser_exe
         b = await p.chromium.launch(**launch_opts)
+        if os.environ.get('ONLY') == '26':
+            await sec26(b, base); await b.close(); srv.shutdown()
+            print('SECTION 26 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
+        if os.environ.get('ONLY') == '25':
+            await sec25(b, base); await b.close(); srv.shutdown()
+            print('SECTION 25 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
         if os.environ.get('ONLY') == '24':
             await sec24(b, base); await b.close(); srv.shutdown()
             print('SECTION 24 ' + ('PASSED' if not FAILED else f'FAILED ({len(FAILED)}): {FAILED}')); sys.exit(1 if FAILED else 0)
@@ -1635,6 +1907,8 @@ async def main():
         await sec22(b, base)
         await sec23(b, base)
         await sec24(b, base)
+        await sec25(b, base)
+        await sec26(b, base)
         await b.close()
     srv.shutdown()
     print('\nALL BROWSER TESTS PASSED' if not FAILED else f'\nBROWSER TESTS FAILED ({len(FAILED)}): {FAILED}')
