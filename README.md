@@ -223,12 +223,14 @@
 
 | 项目 | 结果 |
 |---|---|
-| `bash tools/check.sh`（12 项：语法 / 锚点 / 真实引擎 / 算法 / 二维码 / 生成文件同步） | **通过** |
+| `bash tools/check.sh`（12 项：语法 / 锚点 / 真实引擎 / 算法 / 二维码 / 生成文件同步） | **通过**（Windows 上 `python3` 是应用商店占位符，后三项用 `python` 复核同样通过；`i18n.js` 重生成在 Windows 下会写成 CRLF，内容与 LF 版本一致） |
 | 浏览器回归：原有 244 项 + 第 25 节 16 项 + 第 26 节 15 项，共 275 项 | **全部通过** |
 | 第 25 节在 3.39.0 代码上反向运行 | 13 项按预期失败，25e 因旧版没有确认框而中断 |
-| Android APK / PC exe / Rust 编译 / CI 工作流 | **未验证**：本轮环境没有 Android SDK、Kotlin、Rust 工具链，也不能运行 GitHub Actions |
+| Android APK / PC exe / Rust 编译 | **已在本机验证**：WASM 重编译逐字节一致（576,138 字节，SHA-256 `f7338e21…`）；Android `3.40.0-offline` / versionCode 54 的 Release（已签名）与 Debug APK；PC `cargo tauri build` 产出 `tmx-mapforge.exe` / NSIS 安装包 / MSI 安装包 |
+| CI 工作流 | 未在本机运行（推送到 GitHub 后由 Actions 执行） |
 
 原有用例改动 4 条：第 12 节取消回滚（写回出生点后压缩长度偶尔变化，约 2% 误报）、11l（固定等待短于功能允许的最长时间）、23p（等输入框获得焦点再打字）、23s（按「自动备份、不再询问」的新行为改写）。
+另加固 1 条：25h 落笔前清掉 25g 残留的「对比上一张」提示条——该提示条在画布上方停留 5 秒且可点击（`pointer-events:auto`），落笔点正好在它下面时 `pointerdown` 会被提示条吃掉，本机复跑时偶发画不出墙。
 
 ---
 

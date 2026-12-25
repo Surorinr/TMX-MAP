@@ -1442,9 +1442,13 @@ async def sec25(b, base):
     ox, oy = await pg.evaluate("()=>{const v=__tmx.S.view,r=document.getElementById('map').getBoundingClientRect();v.zoom=6;v.x=(r.width-360)/2;v.y=(r.height-360)/2;v.fitted=false;__tmx.renderMap();return [r.left+v.x,r.top+v.y]}")
     at = lambda c, r: (ox + (c + .5) * 6, oy + (r + .5) * 6)
     WALLS = "([a,b,c,d])=>{const m=__tmx.getMatrix('wall_matrix',__tmx.S.snapshot);let n=0;for(let r=a;r<=b;r++){let hit=0;for(let q=c;q<=d;q++)if(m.data[r*60+q]===1)hit=1;n+=hit}return n}"
+    # 回归加固：25g 的「对比上一张」提示条会在画布上方停留 5 秒且可点击（pointer-events:auto），
+    # 落笔点正好在它下面时 pointerdown 会被提示条吃掉、画不出墙（本机曾因此偶发失败）。先清掉残留提示条。
+    await pg.evaluate("document.querySelectorAll('#toastBox .toast').forEach(t => t.remove())")
     await pg.mouse.move(*at(5, 3)); await pg.mouse.down()
     for c, r_, st in ((2, 3, 3), (-6, 3, 4), (-6, 55, 6), (5, 55, 6)): await pg.mouse.move(*at(c, r_), steps=st)
     await pg.mouse.up(); await settle(pg); far = await pg.evaluate(WALLS, [8, 50, 0, 6])
+    await pg.evaluate("document.querySelectorAll('#toastBox .toast').forEach(t => t.remove())")
     await pg.mouse.move(*at(56, 10)); await pg.mouse.down()
     for c, r_ in ((58, 14), (58, 16), (61, 17), (58, 18), (57, 24)): await pg.mouse.move(*at(c, r_), steps=2)
     await pg.mouse.up(); await settle(pg); near = await pg.evaluate(WALLS, [10, 24, 53, 59])
